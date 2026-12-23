@@ -1,0 +1,6 @@
+id=audio_control_ksu
+name=Audio Control (Volume Media Keys)
+version=v1.0.0
+versionCode=100
+author=cenior-pomidor
+description=Control media playback via hardware volume buttons regardless of screen state (native evdev + uinput daemon with KernelSU WebUI)

@@ -1,0 +1,7 @@
+build/
+dist/
+module/bin/
+*.zip
+*.o
+*.log
+.DS_Store

@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Audio Control (KernelSU)</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <h1>Audio Control</h1>
+        <p class="subtitle">Управление медиа кнопками громкости</p>
+      </div>
+      <span id="status-badge" class="badge badge-warn">Загрузка…</span>
+    </header>
+
+    <div id="api-warning" class="alert hidden">
+      KernelSU WebUI API недоступен. Откройте страницу внутри KernelSU Manager / KsuWebUI.
+    </div>
+
+    <!-- Status & Quick Controls -->
+    <section class="card">
+      <div class="row switch-row">
+        <div>
+          <div class="label">Включить перехват жестов</div>
+          <div class="hint" id="daemon-meta">PID: — • uinput: —</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="enabled" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="btn-row">
+        <button id="btn-restart" class="btn btn-secondary" type="button">Перезапустить демон</button>
+        <button id="btn-refresh" class="btn btn-secondary" type="button">Обновить</button>
+      </div>
+
+      <div class="divider"></div>
+      <div class="mini-title">Тест отправки медиа-команд</div>
+      <div class="btn-row btn-row-3">
+        <button class="btn btn-chip" type="button" data-test="prev">⏮ Пред.</button>
+        <button class="btn btn-chip" type="button" data-test="play_pause">⏯ Пауза</button>
+        <button class="btn btn-chip" type="button" data-test="next">⏭ След.</button>
+      </div>
+    </section>
+
+    <!-- Gestures -->
+    <section class="card">
+      <div class="card-head">
+        <h2>Жесты кнопок громкости</h2>
+        <div class="preset-group">
+          <button id="preset-hold" class="btn-link" type="button">Удержание</button>
+          <button id="preset-double" class="btn-link" type="button">2× нажатие</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="long_vol_up">Удержание Громкость +</label>
+        <select id="long_vol_up" class="action-select"></select>
+      </div>
+
+      <div class="field">
+        <label for="long_vol_down">Удержание Громкость −</label>
+        <select id="long_vol_down" class="action-select"></select>
+      </div>
+
+      <div class="field">
+        <label for="both_press">Обе кнопки одновременно (Vol+ и Vol−)</label>
+        <select id="both_press" class="action-select"></select>
+      </div>
+
+      <div class="field">
+        <label for="double_vol_up">Двойное нажатие Громкость +</label>
+        <select id="double_vol_up" class="action-select"></select>
+      </div>
+
+      <div class="field">
+        <label for="double_vol_down">Двойное нажатие Громкость −</label>
+        <select id="double_vol_down" class="action-select"></select>
+      </div>
+
+      <p class="hint">Короткое одиночное нажатие всегда регулирует громкость как обычно. Комбинация Питание + Громкость (скриншот/перезагрузка) сохраняется.</p>
+    </section>
+
+    <!-- Timings -->
+    <section class="card">
+      <h2>Тайминги</h2>
+
+      <div class="range-field">
+        <div class="range-top">
+          <label for="long_press_ms">Порог удержания</label>
+          <span class="val" id="long_press_ms_val">400 мс</span>
+        </div>
+        <input type="range" id="long_press_ms" min="150" max="1200" step="25" value="400">
+      </div>
+
+      <div class="range-field">
+        <div class="range-top">
+          <label for="double_press_ms">Окно двойного нажатия</label>
+          <span class="val" id="double_press_ms_val">300 мс</span>
+        </div>
+        <input type="range" id="double_press_ms" min="150" max="600" step="25" value="300">
+      </div>
+
+      <div class="range-field">
+        <div class="range-top">
+          <label for="both_chord_ms">Окно нажатия обеих кнопок</label>
+          <span class="val" id="both_chord_ms_val">200 мс</span>
+        </div>
+        <input type="range" id="both_chord_ms" min="50" max="400" step="10" value="200">
+      </div>
+    </section>
+
+    <!-- Behavior -->
+    <section class="card">
+      <h2>Поведение и отклик</h2>
+
+      <div class="row switch-row">
+        <div>
+          <div class="label">Только когда играет медиа</div>
+          <div class="hint">Выключено = жесты работают всегда (и на паузе, и с выкл. экраном)</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="only_when_media_active">
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="field">
+        <label for="dispatch_mode">Способ отправки медиа-команд</label>
+        <select id="dispatch_mode">
+          <option value="media_session">MediaSession Binder (рекомендуется для выкл. экрана)</option>
+          <option value="uinput">uinput аппаратные медиа-кнопки (мин. задержка)</option>
+          <option value="input">input keyevent (совместимый режим)</option>
+        </select>
+      </div>
+
+      <div class="row switch-row">
+        <div>
+          <div class="label">Виброотклик при срабатывании</div>
+          <div class="hint">Короткая вибрация, удобно в кармане</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="haptic_feedback" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="range-field">
+        <div class="range-top">
+          <label for="haptic_ms">Длительность вибрации</label>
+          <span class="val" id="haptic_ms_val">25 мс</span>
+        </div>
+        <input type="range" id="haptic_ms" min="5" max="100" step="5" value="25">
+      </div>
+
+      <div class="row switch-row">
+        <div>
+          <div class="label">Внешние USB / Bluetooth устройства</div>
+          <div class="hint">По умолчанию перехватываются только кнопки самого смартфона</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="include_external_devices">
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="row switch-row">
+        <div>
+          <div class="label">Подробный лог (debug)</div>
+          <div class="hint">Логировать каждое событие для отладки</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="debug_log">
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <!-- Actions -->
+    <div class="save-bar">
+      <button id="btn-save" class="btn btn-primary" type="button">Сохранить и применить</button>
+      <button id="btn-reset" class="btn btn-danger" type="button">Сброс</button>
+    </div>
+
+    <!-- Diagnostics -->
+    <section class="card">
+      <div class="card-head">
+        <h2>Диагностика</h2>
+        <div class="preset-group">
+          <button id="btn-load-diag" class="btn-link" type="button">Обновить</button>
+          <button id="btn-clear-log" class="btn-link" type="button">Очистить лог</button>
+        </div>
+      </div>
+      <div class="mini-title">Обнаруженные устройства ввода</div>
+      <pre id="devices-box" class="console">—</pre>
+      <div class="mini-title">Лог демона</div>
+      <pre id="logs-box" class="console">—</pre>
+    </section>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>
