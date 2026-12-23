@@ -35,7 +35,7 @@
 
 typedef struct {
     int fd;
-    char path[64];
+    char path[300];
     char name[128];
     uint16_t bustype;
     bool has_vol_up;
@@ -433,7 +433,7 @@ static int scan_devices(DaemonCtx *ctx, bool list_only) {
     while ((ent = readdir(dir)) != NULL && ctx->dev_count < MAX_INPUT_DEVS) {
         if (strncmp(ent->d_name, "event", 5) != 0) continue;
 
-        char path[64];
+        char path[300];
         snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
 
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -485,9 +485,9 @@ static int scan_devices(DaemonCtx *ctx, bool list_only) {
 
         InputDevice *d = &ctx->devs[ctx->dev_count++];
         d->fd = fd;
-        strncpy(d->path, path, sizeof(d->path) - 1);
+        memcpy(d->path, path, sizeof(d->path));
         d->path[sizeof(d->path) - 1] = '\0';
-        strncpy(d->name, name, sizeof(d->name) - 1);
+        memcpy(d->name, name, sizeof(d->name));
         d->name[sizeof(d->name) - 1] = '\0';
         d->bustype = id.bustype;
         d->has_vol_up = has_up;
@@ -573,7 +573,7 @@ static int setup_uinput(DaemonCtx *ctx) {
     usetup.id.vendor = 0x1d6b;
     usetup.id.product = 0x0104;
     usetup.id.version = 1;
-    strncpy(usetup.name, VIRTUAL_DEV_NAME, UINPUT_MAX_NAME_SIZE - 1);
+    snprintf(usetup.name, sizeof(usetup.name), "%s", VIRTUAL_DEV_NAME);
     if (ioctl(ufd, UI_DEV_SETUP, &usetup) == 0) {
         setup_ok = true;
     }
@@ -586,7 +586,7 @@ static int setup_uinput(DaemonCtx *ctx) {
         udev.id.vendor = 0x1d6b;
         udev.id.product = 0x0104;
         udev.id.version = 1;
-        strncpy(udev.name, VIRTUAL_DEV_NAME, UINPUT_MAX_NAME_SIZE - 1);
+        snprintf(udev.name, sizeof(udev.name), "%s", VIRTUAL_DEV_NAME);
         if (write(ufd, &udev, sizeof(udev)) != (ssize_t)sizeof(udev)) {
             log_msg(ctx, false, "Failed to write uinput_user_dev: %s", strerror(errno));
             close(ufd);
@@ -656,18 +656,18 @@ int main(int argc, char **argv) {
     DaemonCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.uinput_fd = -1;
-    strncpy(ctx.config_path, "/data/adb/audio_control_ksu/config.conf", sizeof(ctx.config_path) - 1);
-    strncpy(ctx.pid_path, "/data/adb/audio_control_ksu/daemon.pid", sizeof(ctx.pid_path) - 1);
-    strncpy(ctx.log_path, "/data/adb/audio_control_ksu/daemon.log", sizeof(ctx.log_path) - 1);
+    snprintf(ctx.config_path, sizeof(ctx.config_path), "%s", "/data/adb/audio_control_ksu/config.conf");
+    snprintf(ctx.pid_path, sizeof(ctx.pid_path), "%s", "/data/adb/audio_control_ksu/daemon.pid");
+    snprintf(ctx.log_path, sizeof(ctx.log_path), "%s", "/data/adb/audio_control_ksu/daemon.log");
 
     bool list_only = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-            strncpy(ctx.config_path, argv[++i], sizeof(ctx.config_path) - 1);
+            snprintf(ctx.config_path, sizeof(ctx.config_path), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--pidfile") == 0 && i + 1 < argc) {
-            strncpy(ctx.pid_path, argv[++i], sizeof(ctx.pid_path) - 1);
+            snprintf(ctx.pid_path, sizeof(ctx.pid_path), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
-            strncpy(ctx.log_path, argv[++i], sizeof(ctx.log_path) - 1);
+            snprintf(ctx.log_path, sizeof(ctx.log_path), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--list-devices") == 0) {
             list_only = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
