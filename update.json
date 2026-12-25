@@ -1,6 +1,6 @@
 {
-  "version": "v1.1.1",
-  "versionCode": 111,
-  "zipUrl": "https://github.com/cenior-pomidor/Audio_control_kernel-SU/releases/download/v1.1.1/audio_control_ksu-v1.1.1.zip",
+  "version": "v1.2.0",
+  "versionCode": 120,
+  "zipUrl": "https://github.com/cenior-pomidor/Audio_control_kernel-SU/releases/download/v1.2.0/audio_control_ksu-v1.2.0.zip",
   "changelog": "https://raw.githubusercontent.com/cenior-pomidor/Audio_control_kernel-SU/main/CHANGELOG.md"
 }

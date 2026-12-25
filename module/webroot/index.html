@@ -50,7 +50,7 @@
     <!-- Gestures -->
     <section class="card">
       <div class="card-head">
-        <h2>Жесты кнопок громкости</h2>
+        <h2>Жесты кнопок</h2>
         <div class="preset-group">
           <button id="preset-hold" class="btn-link" type="button">Удержание</button>
           <button id="preset-double" class="btn-link" type="button">2× нажатие</button>
@@ -68,6 +68,11 @@
       </div>
 
       <div class="field">
+        <label for="long_power">Удержание кнопки включения (Питание)</label>
+        <select id="long_power" class="action-select"></select>
+      </div>
+
+      <div class="field">
         <label for="both_press">Обе кнопки одновременно (Vol+ и Vol−)</label>
         <select id="both_press" class="action-select"></select>
       </div>
@@ -82,7 +87,7 @@
         <select id="double_vol_down" class="action-select"></select>
       </div>
 
-      <p class="hint">Короткое одиночное нажатие всегда регулирует громкость как обычно. Комбинация Питание + Громкость (скриншот/перезагрузка) сохраняется.</p>
+      <p class="hint">Короткое нажатие регулирует громкость или включает/выключает экран как обычно. Комбинация Питание + Громкость (скриншот/перезагрузка) сохраняется.</p>
     </section>
 
     <!-- Timings -->

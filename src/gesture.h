@@ -44,6 +44,7 @@ typedef struct {
     GestureCallbacks cb;
     KeySlot vol_up;
     KeySlot vol_down;
+    KeySlot power;
     bool power_down;
 } GestureEngine;
 

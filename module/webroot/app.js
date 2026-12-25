@@ -37,11 +37,22 @@
   const SELECT_KEYS = [
     "long_vol_up",
     "long_vol_down",
+    "long_power",
     "both_press",
     "double_vol_up",
     "double_vol_down",
     "dispatch_mode"
   ];
+
+  const SELECT_DEFAULTS = {
+    long_vol_up: "next",
+    long_vol_down: "prev",
+    long_power: "play_pause",
+    both_press: "play_pause",
+    double_vol_up: "none",
+    double_vol_down: "none",
+    dispatch_mode: "media_session"
+  };
 
   const RANGE_KEYS = [
     "long_press_ms",
@@ -163,10 +174,8 @@
       });
 
       SELECT_KEYS.forEach((k) => {
-        if (k in cfg) {
-          const el = document.getElementById(k);
-          el.value = cfg[k];
-        }
+        const el = document.getElementById(k);
+        el.value = (k in cfg) ? cfg[k] : SELECT_DEFAULTS[k];
       });
 
       RANGE_KEYS.forEach((k) => {
@@ -224,6 +233,7 @@
   function applyPresetHold() {
     document.getElementById("long_vol_up").value = "next";
     document.getElementById("long_vol_down").value = "prev";
+    document.getElementById("long_power").value = "play_pause";
     document.getElementById("both_press").value = "play_pause";
     document.getElementById("double_vol_up").value = "none";
     document.getElementById("double_vol_down").value = "none";
@@ -233,6 +243,7 @@
   function applyPresetDouble() {
     document.getElementById("long_vol_up").value = "none";
     document.getElementById("long_vol_down").value = "none";
+    document.getElementById("long_power").value = "play_pause";
     document.getElementById("both_press").value = "play_pause";
     document.getElementById("double_vol_up").value = "next";
     document.getElementById("double_vol_down").value = "prev";

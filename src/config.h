@@ -27,6 +27,7 @@ typedef struct {
 
     MediaAction long_vol_up;
     MediaAction long_vol_down;
+    MediaAction long_power;
     MediaAction both_press;
     MediaAction double_vol_up;
     MediaAction double_vol_down;

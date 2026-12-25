@@ -20,6 +20,7 @@
 | **Короткое нажатие `Vol+` / `Vol−`** | Обычная регулировка громкости |
 | **Удержание `Vol+`** (400 мс) | Следующий трек (`next`) |
 | **Удержание `Vol−`** (400 мс) | Предыдущий трек (`prev`) |
+| **Удержание `Питание`** (400 мс) | Play / Pause (`play_pause`) |
 | **Обе кнопки одновременно (`Vol+` + `Vol−`)** | Play / Pause (`play_pause`) |
 | **Двойное нажатие `Vol+` / `Vol−`** | Отключено (настраивается в WebUI; есть готовый пресет «2× нажатие») |
 
@@ -41,6 +42,7 @@
 enabled=1
 long_vol_up=next
 long_vol_down=prev
+long_power=play_pause
 both_press=play_pause
 double_vol_up=none
 double_vol_down=none

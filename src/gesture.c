@@ -18,6 +18,7 @@ static KeySlot *get_other_slot(GestureEngine *eng, int code) {
 static MediaAction get_long_action(const GestureEngine *eng, int code) {
     if (code == KEY_VOLUMEUP) return eng->cfg.long_vol_up;
     if (code == KEY_VOLUMEDOWN) return eng->cfg.long_vol_down;
+    if (code == KEY_POWER) return eng->cfg.long_power;
     return ACTION_NONE;
 }
 
@@ -97,6 +98,11 @@ void gesture_init(GestureEngine *eng, const AppConfig *cfg, GestureCallbacks cb)
     eng->vol_down.press_time_ms = 0;
     eng->vol_down.deadline_ms = 0;
 
+    eng->power.code = KEY_POWER;
+    eng->power.state = KEY_STATE_IDLE;
+    eng->power.press_time_ms = 0;
+    eng->power.deadline_ms = 0;
+
     eng->power_down = false;
 }
 
@@ -111,7 +117,8 @@ void gesture_update_config(GestureEngine *eng, const AppConfig *cfg) {
 bool gesture_is_busy(const GestureEngine *eng) {
     if (!eng) return false;
     return eng->vol_up.state != KEY_STATE_IDLE ||
-           eng->vol_down.state != KEY_STATE_IDLE;
+           eng->vol_down.state != KEY_STATE_IDLE ||
+           eng->power.state != KEY_STATE_IDLE;
 }
 
 static void consider_deadline(const KeySlot *slot, int64_t now_ms, int *min_ms) {
@@ -132,6 +139,7 @@ int gesture_next_timeout_ms(const GestureEngine *eng, int64_t now_ms) {
     int min_ms = -1;
     consider_deadline(&eng->vol_up, now_ms, &min_ms);
     consider_deadline(&eng->vol_down, now_ms, &min_ms);
+    consider_deadline(&eng->power, now_ms, &min_ms);
     return min_ms;
 }
 
@@ -155,21 +163,78 @@ void gesture_tick(GestureEngine *eng, int64_t now_ms) {
     if (!eng) return;
     tick_slot(eng, &eng->vol_up, now_ms);
     tick_slot(eng, &eng->vol_down, now_ms);
+    tick_slot(eng, &eng->power, now_ms);
 }
 
 void gesture_on_power_key(GestureEngine *eng, int value, int64_t now_ms) {
     if (!eng) return;
     gesture_tick(eng, now_ms);
 
+    /* Hardware auto-repeat (value == 2) */
+    if (value == 2) {
+        if (eng->power.state == KEY_STATE_PASSTHROUGH) {
+            emit_key(eng, KEY_POWER, 2);
+        }
+        return;
+    }
+
     if (value == 1) {
-        eng->power_down = true;
+        bool vol_held = (eng->vol_up.state == KEY_STATE_PENDING_HOLD ||
+                         eng->vol_up.state == KEY_STATE_PASSTHROUGH ||
+                         eng->vol_down.state == KEY_STATE_PENDING_HOLD ||
+                         eng->vol_down.state == KEY_STATE_PASSTHROUGH);
+
         /* Preserve Power + Vol- (screenshot) and Power + Vol+ combos */
         promote_pending_to_passthrough(eng, &eng->vol_up);
         promote_pending_to_passthrough(eng, &eng->vol_down);
         flush_wait_double(eng, &eng->vol_up);
         flush_wait_double(eng, &eng->vol_down);
-    } else if (value == 0) {
+
+        bool intercept_power = !vol_held &&
+                               eng->cfg.long_power != ACTION_NONE &&
+                               should_intercept(eng);
+
+        eng->power_down = true;
+
+        if (!intercept_power) {
+            eng->power.state = KEY_STATE_PASSTHROUGH;
+            eng->power.press_time_ms = now_ms;
+            eng->power.deadline_ms = 0;
+            emit_key(eng, KEY_POWER, 1);
+            return;
+        }
+
+        eng->power.state = KEY_STATE_PENDING_HOLD;
+        eng->power.press_time_ms = now_ms;
+        eng->power.deadline_ms = now_ms + eng->cfg.long_press_ms;
+        return;
+    }
+
+    if (value == 0) {
         eng->power_down = false;
+        switch (eng->power.state) {
+            case KEY_STATE_PASSTHROUGH:
+                eng->power.state = KEY_STATE_IDLE;
+                eng->power.deadline_ms = 0;
+                emit_key(eng, KEY_POWER, 0);
+                break;
+
+            case KEY_STATE_CONSUMED:
+                eng->power.state = KEY_STATE_IDLE;
+                eng->power.deadline_ms = 0;
+                break;
+
+            case KEY_STATE_PENDING_HOLD:
+                eng->power.state = KEY_STATE_IDLE;
+                eng->power.deadline_ms = 0;
+                emit_tap(eng, KEY_POWER);
+                break;
+
+            case KEY_STATE_WAIT_DOUBLE:
+            case KEY_STATE_IDLE:
+            default:
+                break;
+        }
     }
 }
 
@@ -191,6 +256,11 @@ void gesture_on_volume_key(GestureEngine *eng, int code, int value, int64_t now_
 
     /* Key DOWN (value == 1) */
     if (value == 1) {
+        /* If Power is currently pending a hold, promote it first to preserve Power+Vol combos */
+        if (eng->power_down) {
+            promote_pending_to_passthrough(eng, &eng->power);
+        }
+
         /* If another key was waiting for a double-tap, flush it as a normal tap */
         flush_wait_double(eng, other);
 

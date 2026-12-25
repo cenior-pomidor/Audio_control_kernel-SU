@@ -2,6 +2,7 @@
 #include "config.h"
 #include "gesture.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -592,6 +593,46 @@ static bool is_external_bus(uint16_t bustype) {
     return bustype == BUS_USB || bustype == BUS_BLUETOOTH;
 }
 
+static bool str_contains_icase(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static bool is_dedicated_power_key_device(int fd, const char *name,
+                                          const unsigned long *key_bits) {
+    unsigned long ev_bits[NBITS(EV_MAX + 1)];
+    memset(ev_bits, 0, sizeof(ev_bits));
+    if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0) {
+        return false;
+    }
+    /* Never grab touchscreens, sensors, pointers, headsets, or full keyboards */
+    if (TEST_BIT(EV_ABS, ev_bits) || TEST_BIT(EV_REL, ev_bits)) {
+        return false;
+    }
+    if (TEST_BIT(KEY_A, key_bits) || TEST_BIT(KEY_MEDIA, key_bits)) {
+        return false;
+    }
+    static const char *const blocked[] = {
+        "touch", "finger", "fpc", "goodix", "focal", "synaptics",
+        "atmel", "headset", "jack", "h2w", "hall", "lid", "sensor"
+    };
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
+        if (str_contains_icase(name, blocked[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void close_devices(DaemonCtx *ctx) {
     for (int i = 0; i < ctx->dev_count; i++) {
         if (ctx->devs[i].fd >= 0) {
@@ -652,7 +693,10 @@ static int scan_devices(DaemonCtx *ctx, bool list_only) {
         bool has_down = TEST_BIT(KEY_VOLUMEDOWN, key_bits) != 0;
         bool has_pwr = TEST_BIT(KEY_POWER, key_bits) != 0;
 
-        if (!has_up && !has_down) {
+        bool is_vol_dev = has_up || has_down;
+        bool is_pwr_dev = !is_vol_dev && has_pwr && is_dedicated_power_key_device(fd, name, key_bits);
+
+        if (!is_vol_dev && !is_pwr_dev) {
             close(fd);
             continue;
         }
@@ -668,6 +712,12 @@ static int scan_devices(DaemonCtx *ctx, bool list_only) {
 
         if (ext && !ctx->cfg.include_external_devices) {
             log_msg(ctx, true, "Skipping external device %s (%s, bus=0x%04x)", path, name, id.bustype);
+            close(fd);
+            continue;
+        }
+
+        if (is_pwr_dev && ctx->cfg.long_power == ACTION_NONE) {
+            log_msg(ctx, true, "Skipping power-only device %s (%s) since long_power=none", path, name);
             close(fd);
             continue;
         }
@@ -728,9 +778,9 @@ static int setup_uinput(DaemonCtx *ctx) {
         }
     }
 
-    /* Ensure volume and media control keys are always registered */
+    /* Ensure volume, power, and media control keys are always registered */
     static const int extra_keys[] = {
-        KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_MUTE,
+        KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_POWER, KEY_MUTE,
         KEY_NEXTSONG, KEY_PREVIOUSSONG, KEY_PLAYPAUSE,
         KEY_PLAYCD, KEY_PAUSECD, KEY_STOPCD,
         KEY_FASTFORWARD, KEY_REWIND
@@ -895,10 +945,11 @@ int main(int argc, char **argv) {
     gesture_init(&ctx.engine, &ctx.cfg, cbs);
 
     log_msg(&ctx, false,
-            "Starting Audio Control daemon (pid=%d, enabled=%d, long_up=%s, long_down=%s, both=%s, dbl_up=%s, dbl_down=%s, allow_screen_on=%d, only_media=%d, dispatch=%s)",
+            "Starting Audio Control daemon (pid=%d, enabled=%d, long_up=%s, long_down=%s, long_pwr=%s, both=%s, dbl_up=%s, dbl_down=%s, allow_screen_on=%d, only_media=%d, dispatch=%s)",
             (int)getpid(), ctx.cfg.enabled ? 1 : 0,
             action_to_string(ctx.cfg.long_vol_up),
             action_to_string(ctx.cfg.long_vol_down),
+            action_to_string(ctx.cfg.long_power),
             action_to_string(ctx.cfg.both_press),
             action_to_string(ctx.cfg.double_vol_up),
             action_to_string(ctx.cfg.double_vol_down),
@@ -916,22 +967,25 @@ int main(int argc, char **argv) {
         if (g_reload) {
             g_reload = 0;
             bool old_ext = ctx.cfg.include_external_devices;
+            bool old_need_pwr = (ctx.cfg.long_power != ACTION_NONE);
             config_load_file(&ctx.cfg, ctx.config_path);
             gesture_update_config(&ctx.engine, &ctx.cfg);
             ctx.screen_cache_valid = false;
             ctx.media_cache_valid = false;
             log_msg(&ctx, false,
-                    "Config reloaded (enabled=%d, long_up=%s, long_down=%s, both=%s, dbl_up=%s, dbl_down=%s, allow_screen_on=%d, only_media=%d, dispatch=%s)",
+                    "Config reloaded (enabled=%d, long_up=%s, long_down=%s, long_pwr=%s, both=%s, dbl_up=%s, dbl_down=%s, allow_screen_on=%d, only_media=%d, dispatch=%s)",
                     ctx.cfg.enabled ? 1 : 0,
                     action_to_string(ctx.cfg.long_vol_up),
                     action_to_string(ctx.cfg.long_vol_down),
+                    action_to_string(ctx.cfg.long_power),
                     action_to_string(ctx.cfg.both_press),
                     action_to_string(ctx.cfg.double_vol_up),
                     action_to_string(ctx.cfg.double_vol_down),
                     ctx.cfg.allow_when_screen_on ? 1 : 0,
                     ctx.cfg.only_when_media_active ? 1 : 0,
                     dispatch_mode_to_string(ctx.cfg.dispatch_mode));
-            if (old_ext != ctx.cfg.include_external_devices) {
+            bool new_need_pwr = (ctx.cfg.long_power != ACTION_NONE);
+            if (old_ext != ctx.cfg.include_external_devices || old_need_pwr != new_need_pwr) {
                 open_and_grab_all(&ctx);
             }
         }
@@ -999,8 +1053,12 @@ int main(int argc, char **argv) {
                     /* Keep CPU awake while button gesture is active */
                     wakelock_acquire(&ctx, now, ctx.cfg.long_press_ms + 500);
                     gesture_on_volume_key(&ctx.engine, ev.code, ev.value, now);
+                } else if (ev.type == EV_KEY && ev.code == KEY_POWER) {
+                    ctx.screen_cache_valid = false;
+                    wakelock_acquire(&ctx, now, ctx.cfg.long_press_ms + 500);
+                    gesture_on_power_key(&ctx.engine, ev.value, now);
                 } else if (ev.type == EV_MSC) {
-                    /* Skip raw scan codes so swallowed volume presses emit nothing */
+                    /* Skip raw scan codes so swallowed key presses emit nothing */
                     continue;
                 } else if (ev.type == EV_SYN) {
                     if (forwarded_non_vol) {
@@ -1008,11 +1066,7 @@ int main(int argc, char **argv) {
                         forwarded_non_vol = false;
                     }
                 } else {
-                    if (ev.type == EV_KEY && ev.code == KEY_POWER) {
-                        ctx.screen_cache_valid = false;
-                        gesture_on_power_key(&ctx.engine, ev.value, now);
-                    }
-                    /* Forward all non-volume events (including KEY_POWER & EV_SW) immediately */
+                    /* Forward all other events (e.g. EV_SW, other EV_KEY) immediately */
                     uinput_send_event(ctx.uinput_fd, ev.type, ev.code, ev.value);
                     forwarded_non_vol = true;
                 }

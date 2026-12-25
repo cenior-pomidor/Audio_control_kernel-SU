@@ -68,6 +68,7 @@ static void test_config_parsing(void) {
     assert(cfg.enabled == true);
     assert(cfg.long_vol_up == ACTION_NEXT);
     assert(cfg.long_vol_down == ACTION_PREV);
+    assert(cfg.long_power == ACTION_PLAY_PAUSE);
     assert(cfg.both_press == ACTION_PLAY_PAUSE);
     assert(cfg.double_vol_up == ACTION_NONE);
     assert(cfg.allow_when_screen_on == false);
@@ -82,6 +83,9 @@ static void test_config_parsing(void) {
 
     assert(config_parse_line(&cfg, "double_vol_up = \"fast_forward\""));
     assert(cfg.double_vol_up == ACTION_FAST_FORWARD);
+
+    assert(config_parse_line(&cfg, "long_power = stop"));
+    assert(cfg.long_power == ACTION_STOP);
 
     assert(config_parse_line(&cfg, "dispatch_mode = uinput"));
     assert(cfg.dispatch_mode == DISPATCH_UINPUT);
@@ -240,31 +244,111 @@ static void test_power_combo_protection(void) {
     GestureEngine eng;
     gesture_init(&eng, &cfg, make_cbs(&m));
 
-    /* Case A: Power pressed first, then Vol- (screenshot) */
+    /* Case A: Power pressed first, then Vol- (screenshot) -> promotes Power then passes Vol- */
     gesture_on_power_key(&eng, 1, 1000);
+    assert(m.emitted_key_count == 0);
     gesture_on_volume_key(&eng, KEY_VOLUMEDOWN, 1, 1020);
-    assert(m.emitted_key_count == 1);
-    assert(m.emitted_keys[0][0] == KEY_VOLUMEDOWN && m.emitted_keys[0][1] == 1);
-    gesture_on_volume_key(&eng, KEY_VOLUMEDOWN, 0, 1200);
-    gesture_on_power_key(&eng, 0, 1210);
     assert(m.emitted_key_count == 2);
-    assert(m.emitted_keys[1][1] == 0);
+    assert(m.emitted_keys[0][0] == KEY_POWER && m.emitted_keys[0][1] == 1);
+    assert(m.emitted_keys[1][0] == KEY_VOLUMEDOWN && m.emitted_keys[1][1] == 1);
+    gesture_tick(&eng, 1500);
+    assert(m.triggered_action_count == 0);
+    gesture_on_volume_key(&eng, KEY_VOLUMEDOWN, 0, 1520);
+    gesture_on_power_key(&eng, 0, 1530);
+    assert(m.emitted_key_count == 4);
+    assert(m.emitted_keys[2][0] == KEY_VOLUMEDOWN && m.emitted_keys[2][1] == 0);
+    assert(m.emitted_keys[3][0] == KEY_POWER && m.emitted_keys[3][1] == 0);
     assert(m.triggered_action_count == 0);
 
-    /* Case B: Vol- pressed first, then Power pressed 30ms later -> promotes Vol- immediately */
+    /* Case B: Vol- pressed first, then Power pressed 30ms later -> promotes Vol- and passes Power */
     mock_reset(&m);
     gesture_on_volume_key(&eng, KEY_VOLUMEDOWN, 1, 2000);
     assert(m.emitted_key_count == 0);
     gesture_on_power_key(&eng, 1, 2030);
-    assert(m.emitted_key_count == 1);
+    assert(m.emitted_key_count == 2);
     assert(m.emitted_keys[0][0] == KEY_VOLUMEDOWN && m.emitted_keys[0][1] == 1);
+    assert(m.emitted_keys[1][0] == KEY_POWER && m.emitted_keys[1][1] == 1);
     gesture_tick(&eng, 2500);
     assert(m.triggered_action_count == 0);
     gesture_on_volume_key(&eng, KEY_VOLUMEDOWN, 0, 2550);
     gesture_on_power_key(&eng, 0, 2560);
-    assert(m.emitted_key_count == 2);
-    assert(m.emitted_keys[1][1] == 0);
+    assert(m.emitted_key_count == 4);
+    assert(m.emitted_keys[2][0] == KEY_VOLUMEDOWN && m.emitted_keys[2][1] == 0);
+    assert(m.emitted_keys[3][0] == KEY_POWER && m.emitted_keys[3][1] == 0);
     printf("[PASS] test_power_combo_protection\n");
+}
+
+static void test_power_long_press_and_short_tap(void) {
+    MockEnv m;
+    mock_reset(&m);
+    AppConfig cfg;
+    config_set_defaults(&cfg);
+
+    GestureEngine eng;
+    gesture_init(&eng, &cfg, make_cbs(&m));
+
+    /* 1. Screen OFF + short press Power -> emits tap to wake screen, no media action */
+    m.screen_on = false;
+    gesture_on_power_key(&eng, 1, 1000);
+    assert(gesture_is_busy(&eng));
+    assert(gesture_next_timeout_ms(&eng, 1000) == 400);
+    gesture_on_power_key(&eng, 0, 1120);
+    assert(!gesture_is_busy(&eng));
+    assert(m.emitted_tap_count == 1);
+    assert(m.emitted_taps[0] == KEY_POWER);
+    assert(m.triggered_action_count == 0);
+
+    /* 2. Screen OFF + hold Power >= 400ms -> ACTION_PLAY_PAUSE, KEY_POWER swallowed */
+    mock_reset(&m);
+    m.screen_on = false;
+    gesture_on_power_key(&eng, 1, 2000);
+    gesture_tick(&eng, 2399);
+    assert(m.triggered_action_count == 0);
+    gesture_tick(&eng, 2400);
+    assert(m.triggered_action_count == 1);
+    assert(m.triggered_actions[0] == ACTION_PLAY_PAUSE);
+    gesture_on_power_key(&eng, 0, 2550);
+    assert(!gesture_is_busy(&eng));
+    assert(m.emitted_tap_count == 0);
+    assert(m.emitted_key_count == 0);
+
+    /* 3. Screen ON + default allow_when_screen_on=false -> Power passes straight through */
+    mock_reset(&m);
+    m.screen_on = true;
+    gesture_on_power_key(&eng, 1, 3000);
+    assert(m.emitted_key_count == 1);
+    assert(m.emitted_keys[0][0] == KEY_POWER && m.emitted_keys[0][1] == 1);
+    gesture_tick(&eng, 3600);
+    assert(m.triggered_action_count == 0);
+    gesture_on_power_key(&eng, 0, 3700);
+    assert(m.emitted_key_count == 2);
+    assert(m.emitted_keys[1][0] == KEY_POWER && m.emitted_keys[1][1] == 0);
+
+    /* 4. Screen ON + allow_when_screen_on=true -> Power hold triggers play_pause */
+    mock_reset(&m);
+    m.screen_on = true;
+    cfg.allow_when_screen_on = true;
+    gesture_update_config(&eng, &cfg);
+    gesture_on_power_key(&eng, 1, 4000);
+    gesture_tick(&eng, 4400);
+    gesture_on_power_key(&eng, 0, 4500);
+    assert(m.triggered_action_count == 1);
+    assert(m.triggered_actions[0] == ACTION_PLAY_PAUSE);
+    assert(m.emitted_key_count == 0);
+
+    /* 5. long_power=none -> Power passes straight through even when screen OFF */
+    mock_reset(&m);
+    m.screen_on = false;
+    cfg.long_power = ACTION_NONE;
+    gesture_update_config(&eng, &cfg);
+    gesture_on_power_key(&eng, 1, 5000);
+    assert(m.emitted_key_count == 1);
+    gesture_tick(&eng, 5500);
+    assert(m.triggered_action_count == 0);
+    gesture_on_power_key(&eng, 0, 5600);
+    assert(m.emitted_key_count == 2);
+
+    printf("[PASS] test_power_long_press_and_short_tap\n");
 }
 
 static void test_only_when_media_active_and_disabled(void) {
@@ -388,6 +472,7 @@ int main(void) {
     test_both_buttons_chord();
     test_double_tap_mode_and_continuous_hold();
     test_power_combo_protection();
+    test_power_long_press_and_short_tap();
     test_only_when_media_active_and_disabled();
     test_screen_off_only_and_allow_screen_on();
     printf("All gesture & config unit tests passed!\n");

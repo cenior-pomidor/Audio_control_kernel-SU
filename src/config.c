@@ -38,6 +38,7 @@ void config_set_defaults(AppConfig *cfg) {
 
     cfg->long_vol_up = ACTION_NEXT;
     cfg->long_vol_down = ACTION_PREV;
+    cfg->long_power = ACTION_PLAY_PAUSE;
     cfg->both_press = ACTION_PLAY_PAUSE;
     cfg->double_vol_up = ACTION_NONE;
     cfg->double_vol_down = ACTION_NONE;
@@ -138,6 +139,8 @@ bool config_parse_line(AppConfig *cfg, const char *line) {
         cfg->long_vol_up = action_from_string(val);
     } else if (strcmp(key, "long_vol_down") == 0) {
         cfg->long_vol_down = action_from_string(val);
+    } else if (strcmp(key, "long_power") == 0) {
+        cfg->long_power = action_from_string(val);
     } else if (strcmp(key, "both_press") == 0) {
         cfg->both_press = action_from_string(val);
     } else if (strcmp(key, "double_vol_up") == 0) {

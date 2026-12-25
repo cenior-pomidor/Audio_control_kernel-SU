@@ -1,7 +1,7 @@
 id=audio_control_ksu
 name=Audio Control (Volume Media Keys)
-version=v1.1.1
-versionCode=111
+version=v1.2.0
+versionCode=120
 author=cenior-pomidor
-description=Control media playback via hardware volume buttons (screen-off by default, optional screen-on toggle in KernelSU WebUI)
+description=Control media playback via hardware volume & power buttons (screen-off by default, optional screen-on toggle in KernelSU WebUI)
 updateJson=https://raw.githubusercontent.com/cenior-pomidor/Audio_control_kernel-SU/main/update.json
