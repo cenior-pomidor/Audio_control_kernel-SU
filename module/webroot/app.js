@@ -18,11 +18,21 @@
 
   const BOOL_KEYS = [
     "enabled",
+    "allow_when_screen_on",
     "only_when_media_active",
     "haptic_feedback",
     "include_external_devices",
     "debug_log"
   ];
+
+  const BOOL_DEFAULTS = {
+    enabled: true,
+    allow_when_screen_on: false,
+    only_when_media_active: false,
+    haptic_feedback: true,
+    include_external_devices: false,
+    debug_log: false
+  };
 
   const SELECT_KEYS = [
     "long_vol_up",
@@ -147,9 +157,9 @@
       const cfg = parseKv(res.stdout);
 
       BOOL_KEYS.forEach((k) => {
-        if (k in cfg) {
-          document.getElementById(k).checked = cfg[k] === "1" || cfg[k] === "true";
-        }
+        document.getElementById(k).checked = (k in cfg)
+          ? (cfg[k] === "1" || cfg[k] === "true")
+          : Boolean(BOOL_DEFAULTS[k]);
       });
 
       SELECT_KEYS.forEach((k) => {

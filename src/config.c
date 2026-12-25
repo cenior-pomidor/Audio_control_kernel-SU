@@ -46,6 +46,7 @@ void config_set_defaults(AppConfig *cfg) {
     cfg->double_press_ms = 300;
     cfg->both_chord_ms = 200;
 
+    cfg->allow_when_screen_on = false;
     cfg->only_when_media_active = false;
     cfg->dispatch_mode = DISPATCH_MEDIA_SESSION;
 
@@ -149,6 +150,8 @@ bool config_parse_line(AppConfig *cfg, const char *line) {
         cfg->double_press_ms = clamp_int(atoi(val), 120, 800);
     } else if (strcmp(key, "both_chord_ms") == 0) {
         cfg->both_chord_ms = clamp_int(atoi(val), 40, 500);
+    } else if (strcmp(key, "allow_when_screen_on") == 0) {
+        cfg->allow_when_screen_on = parse_bool(val);
     } else if (strcmp(key, "only_when_media_active") == 0) {
         cfg->only_when_media_active = parse_bool(val);
     } else if (strcmp(key, "dispatch_mode") == 0) {

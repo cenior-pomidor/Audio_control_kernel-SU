@@ -120,8 +120,19 @@
 
       <div class="row switch-row">
         <div>
+          <div class="label">Управление при включённом экране</div>
+          <div class="hint">Выключено = смена треков, стоп и пауза работают только при выключенном экране</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="allow_when_screen_on">
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="row switch-row">
+        <div>
           <div class="label">Только когда играет медиа</div>
-          <div class="hint">Выключено = жесты работают всегда (и на паузе, и с выкл. экраном)</div>
+          <div class="hint">Выключено = жесты работают даже на паузе (с учётом настройки экрана выше)</div>
         </div>
         <label class="switch">
           <input type="checkbox" id="only_when_media_active">

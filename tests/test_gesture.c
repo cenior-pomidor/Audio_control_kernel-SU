@@ -13,6 +13,7 @@ typedef struct {
     MediaAction triggered_actions[64];
     int triggered_action_count;
     bool media_active;
+    bool screen_on;
 } MockEnv;
 
 static void mock_reset(MockEnv *m) {
@@ -44,13 +45,19 @@ static bool mock_is_media_active(void *ud) {
     return m->media_active;
 }
 
+static bool mock_is_screen_on(void *ud) {
+    MockEnv *m = (MockEnv *)ud;
+    return m->screen_on;
+}
+
 static GestureCallbacks make_cbs(MockEnv *m) {
     GestureCallbacks cb = {
         .user_data = m,
         .emit_key = mock_emit_key,
         .emit_tap = mock_emit_tap,
         .trigger_action = mock_trigger_action,
-        .is_media_active = mock_is_media_active
+        .is_media_active = mock_is_media_active,
+        .is_screen_on = mock_is_screen_on
     };
     return cb;
 }
@@ -63,6 +70,7 @@ static void test_config_parsing(void) {
     assert(cfg.long_vol_down == ACTION_PREV);
     assert(cfg.both_press == ACTION_PLAY_PAUSE);
     assert(cfg.double_vol_up == ACTION_NONE);
+    assert(cfg.allow_when_screen_on == false);
     assert(cfg.only_when_media_active == false);
     assert(cfg.dispatch_mode == DISPATCH_MEDIA_SESSION);
 
@@ -77,6 +85,9 @@ static void test_config_parsing(void) {
 
     assert(config_parse_line(&cfg, "dispatch_mode = uinput"));
     assert(cfg.dispatch_mode == DISPATCH_UINPUT);
+
+    assert(config_parse_line(&cfg, "allow_when_screen_on = 1"));
+    assert(cfg.allow_when_screen_on == true);
 
     assert(config_parse_line(&cfg, "only_when_media_active = 1"));
     assert(cfg.only_when_media_active == true);
@@ -297,6 +308,79 @@ static void test_only_when_media_active_and_disabled(void) {
     printf("[PASS] test_only_when_media_active_and_disabled\n");
 }
 
+static void test_screen_off_only_and_allow_screen_on(void) {
+    MockEnv m;
+    mock_reset(&m);
+    AppConfig cfg;
+    config_set_defaults(&cfg);
+    assert(cfg.allow_when_screen_on == false);
+
+    GestureEngine eng;
+    gesture_init(&eng, &cfg, make_cbs(&m));
+
+    /* Screen ON + default allow_when_screen_on=false -> long press passes straight through */
+    m.screen_on = true;
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 1, 1000);
+    assert(m.emitted_key_count == 1);
+    assert(m.emitted_keys[0][0] == KEY_VOLUMEUP && m.emitted_keys[0][1] == 1);
+    gesture_tick(&eng, 1500);
+    assert(m.triggered_action_count == 0);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 0, 1600);
+    assert(m.emitted_key_count == 2);
+    assert(m.emitted_keys[1][1] == 0);
+
+    /* Screen ON + default allow_when_screen_on=false -> both-button chord passes through */
+    mock_reset(&m);
+    m.screen_on = true;
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 1, 2000);
+    gesture_on_volume_key(&eng, KEY_VOLUMEDOWN, 1, 2040);
+    assert(m.triggered_action_count == 0);
+    assert(m.emitted_key_count == 2);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 0, 2100);
+    gesture_on_volume_key(&eng, KEY_VOLUMEDOWN, 0, 2120);
+    assert(m.emitted_key_count == 4);
+
+    /* Screen ON + default allow_when_screen_on=false -> double tap passes through */
+    mock_reset(&m);
+    m.screen_on = true;
+    cfg.long_vol_up = ACTION_NONE;
+    cfg.double_vol_up = ACTION_STOP;
+    gesture_update_config(&eng, &cfg);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 1, 3000);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 0, 3060);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 1, 3140);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 0, 3200);
+    assert(m.triggered_action_count == 0);
+    assert(m.emitted_key_count == 4);
+
+    /* Screen OFF + allow_when_screen_on=false -> gestures trigger normally */
+    mock_reset(&m);
+    m.screen_on = false;
+    config_set_defaults(&cfg);
+    gesture_update_config(&eng, &cfg);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 1, 4000);
+    gesture_tick(&eng, 4400);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 0, 4500);
+    assert(m.triggered_action_count == 1);
+    assert(m.triggered_actions[0] == ACTION_NEXT);
+    assert(m.emitted_key_count == 0);
+
+    /* Screen ON + allow_when_screen_on=true -> gestures trigger even when screen is on */
+    mock_reset(&m);
+    m.screen_on = true;
+    cfg.allow_when_screen_on = true;
+    gesture_update_config(&eng, &cfg);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 1, 5000);
+    gesture_on_volume_key(&eng, KEY_VOLUMEDOWN, 1, 5050);
+    assert(m.triggered_action_count == 1);
+    assert(m.triggered_actions[0] == ACTION_PLAY_PAUSE);
+    assert(m.emitted_key_count == 0);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 0, 5150);
+    gesture_on_volume_key(&eng, KEY_VOLUMEDOWN, 0, 5170);
+
+    printf("[PASS] test_screen_off_only_and_allow_screen_on\n");
+}
+
 int main(void) {
     test_config_parsing();
     test_short_tap_passthrough();
@@ -305,6 +389,7 @@ int main(void) {
     test_double_tap_mode_and_continuous_hold();
     test_power_combo_protection();
     test_only_when_media_active_and_disabled();
+    test_screen_off_only_and_allow_screen_on();
     printf("All gesture & config unit tests passed!\n");
     return 0;
 }

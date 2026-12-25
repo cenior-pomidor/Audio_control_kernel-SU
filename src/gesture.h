@@ -36,6 +36,7 @@ typedef struct {
     void (*emit_tap)(void *user_data, int code);
     void (*trigger_action)(void *user_data, MediaAction action);
     bool (*is_media_active)(void *user_data);
+    bool (*is_screen_on)(void *user_data);
 } GestureCallbacks;
 
 typedef struct {

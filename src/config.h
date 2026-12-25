@@ -35,6 +35,7 @@ typedef struct {
     int double_press_ms;
     int both_chord_ms;
 
+    bool allow_when_screen_on;
     bool only_when_media_active;
     DispatchMode dispatch_mode;
 

@@ -27,6 +27,7 @@
 #define MAX_INPUT_DEVS   32
 #define WAKELOCK_HOLD_MS 1500
 #define MEDIA_CACHE_MS   300
+#define SCREEN_CACHE_MS  250
 
 #define BITS_PER_LONG (sizeof(unsigned long) * 8)
 #define NBITS(x)      ((((x) - 1) / BITS_PER_LONG) + 1)
@@ -59,8 +60,13 @@ typedef struct {
     bool wakelock_held;
     int64_t wakelock_until_ms;
 
+    bool media_cache_valid;
     int64_t media_cache_time_ms;
     bool media_cache_val;
+
+    bool screen_cache_valid;
+    int64_t screen_cache_time_ms;
+    bool screen_cache_val;
 } DaemonCtx;
 
 static volatile sig_atomic_t g_stop = 0;
@@ -315,6 +321,175 @@ static void dispatch_cmd_async(MediaAction action, DispatchMode mode) {
     _exit(0);
 }
 
+static FILE *exec_read_stdout(const char *path, char *const argv[], pid_t *out_pid) {
+    int pipefd[2];
+    if (pipe(pipefd) < 0) return NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        execv(path, argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    FILE *fp = fdopen(pipefd[0], "r");
+    if (!fp) {
+        close(pipefd[0]);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+        return NULL;
+    }
+    *out_pid = pid;
+    return fp;
+}
+
+static void exec_read_close(FILE *fp, pid_t pid) {
+    if (fp) fclose(fp);
+    if (pid > 0) {
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+    }
+}
+
+static bool token_is_word(const char *s, const char *word) {
+    size_t n = strlen(word);
+    if (strncmp(s, word, n) != 0) return false;
+    char c = s[n];
+    return c == '\0' || c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == ',' || c == ')';
+}
+
+static int parse_power_screen_line(const char *line) {
+    const char *p = strstr(line, "mWakefulness=");
+    if (p) {
+        p += strlen("mWakefulness=");
+        if (token_is_word(p, "Awake") || token_is_word(p, "Dreaming")) return 1;
+        if (token_is_word(p, "Asleep") || token_is_word(p, "Dozing")) return 0;
+    }
+
+    p = strstr(line, "Display Power: state=");
+    if (p) {
+        p += strlen("Display Power: state=");
+        if (token_is_word(p, "ON")) return 1;
+        if (token_is_word(p, "OFF") || token_is_word(p, "DOZE") ||
+            token_is_word(p, "DOZE_SUSPEND") || token_is_word(p, "ON_SUSPEND")) {
+            return 0;
+        }
+    }
+
+    p = strstr(line, "wakefulness=");
+    if (p) {
+        p += strlen("wakefulness=");
+        if (token_is_word(p, "Awake") || token_is_word(p, "Dreaming")) return 1;
+        if (token_is_word(p, "Asleep") || token_is_word(p, "Dozing")) return 0;
+    }
+
+    return -1;
+}
+
+static int parse_display_screen_line(const char *line) {
+    const char *p = strstr(line, "mScreenState=");
+    if (p) {
+        p += strlen("mScreenState=");
+    } else {
+        p = strstr(line, "Display State=");
+        if (p) p += strlen("Display State=");
+    }
+    if (!p) return -1;
+
+    if (token_is_word(p, "ON")) return 1;
+    if (token_is_word(p, "OFF") || token_is_word(p, "DOZE") ||
+        token_is_word(p, "DOZE_SUSPEND") || token_is_word(p, "ON_SUSPEND")) {
+        return 0;
+    }
+    return -1;
+}
+
+static int read_int_file(const char *path, int *out_val) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return -1;
+    int v = 0;
+    int ok = (fscanf(fp, "%d", &v) == 1) ? 0 : -1;
+    fclose(fp);
+    if (ok == 0) *out_val = v;
+    return ok;
+}
+
+static int query_screen_on_sysfs(void) {
+    int val = 0;
+    if (read_int_file("/sys/class/leds/lcd-backlight/brightness", &val) == 0) {
+        return val > 0 ? 1 : 0;
+    }
+
+    DIR *dir = opendir("/sys/class/backlight");
+    if (!dir) return -1;
+
+    int result = -1;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char bpath[320];
+        int n = snprintf(bpath, sizeof(bpath), "/sys/class/backlight/%s/brightness", ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(bpath)) continue;
+        if (read_int_file(bpath, &val) == 0) {
+            result = (val > 0) ? 1 : 0;
+            break;
+        }
+    }
+    closedir(dir);
+    return result;
+}
+
+static bool query_screen_on_system(void) {
+    pid_t pid = -1;
+    char *argv_power[] = { "/system/bin/dumpsys", "power", NULL };
+    FILE *fp = exec_read_stdout("/system/bin/dumpsys", argv_power, &pid);
+    if (fp) {
+        char line[512];
+        int state = -1;
+        while (fgets(line, sizeof(line), fp)) {
+            state = parse_power_screen_line(line);
+            if (state >= 0) break;
+        }
+        exec_read_close(fp, pid);
+        if (state >= 0) return state != 0;
+    }
+
+    pid = -1;
+    char *argv_display[] = { "/system/bin/dumpsys", "display", NULL };
+    fp = exec_read_stdout("/system/bin/dumpsys", argv_display, &pid);
+    if (fp) {
+        char line[512];
+        int state = -1;
+        while (fgets(line, sizeof(line), fp)) {
+            state = parse_display_screen_line(line);
+            if (state >= 0) break;
+        }
+        exec_read_close(fp, pid);
+        if (state >= 0) return state != 0;
+    }
+
+    int sysfs_state = query_screen_on_sysfs();
+    if (sysfs_state >= 0) return sysfs_state != 0;
+
+    /* Fail safe: assume screen is on so normal volume buttons are not disrupted */
+    return true;
+}
+
 static bool query_media_active_system(void) {
     /* Fast check via dumpsys audio for active playback tracks or media_session state=3 (PLAYING) */
     FILE *fp = popen("/system/bin/dumpsys media_session 2>/dev/null", "r");
@@ -390,13 +565,27 @@ static void cb_trigger_action(void *user_data, MediaAction action) {
 static bool cb_is_media_active(void *user_data) {
     DaemonCtx *ctx = (DaemonCtx *)user_data;
     int64_t now = monotonic_ms();
-    if (now - ctx->media_cache_time_ms <= MEDIA_CACHE_MS) {
+    if (ctx->media_cache_valid && (now - ctx->media_cache_time_ms) <= MEDIA_CACHE_MS) {
         return ctx->media_cache_val;
     }
     ctx->media_cache_val = query_media_active_system();
     ctx->media_cache_time_ms = now;
+    ctx->media_cache_valid = true;
     log_msg(ctx, true, "media_active=%d", ctx->media_cache_val ? 1 : 0);
     return ctx->media_cache_val;
+}
+
+static bool cb_is_screen_on(void *user_data) {
+    DaemonCtx *ctx = (DaemonCtx *)user_data;
+    int64_t now = monotonic_ms();
+    if (ctx->screen_cache_valid && (now - ctx->screen_cache_time_ms) <= SCREEN_CACHE_MS) {
+        return ctx->screen_cache_val;
+    }
+    ctx->screen_cache_val = query_screen_on_system();
+    ctx->screen_cache_time_ms = now;
+    ctx->screen_cache_valid = true;
+    log_msg(ctx, true, "screen_on=%d", ctx->screen_cache_val ? 1 : 0);
+    return ctx->screen_cache_val;
 }
 
 static bool is_external_bus(uint16_t bustype) {
@@ -700,18 +889,20 @@ int main(int argc, char **argv) {
         .emit_key = cb_emit_key,
         .emit_tap = cb_emit_tap,
         .trigger_action = cb_trigger_action,
-        .is_media_active = cb_is_media_active
+        .is_media_active = cb_is_media_active,
+        .is_screen_on = cb_is_screen_on
     };
     gesture_init(&ctx.engine, &ctx.cfg, cbs);
 
     log_msg(&ctx, false,
-            "Starting Audio Control daemon (pid=%d, enabled=%d, long_up=%s, long_down=%s, both=%s, dbl_up=%s, dbl_down=%s, only_media=%d, dispatch=%s)",
+            "Starting Audio Control daemon (pid=%d, enabled=%d, long_up=%s, long_down=%s, both=%s, dbl_up=%s, dbl_down=%s, allow_screen_on=%d, only_media=%d, dispatch=%s)",
             (int)getpid(), ctx.cfg.enabled ? 1 : 0,
             action_to_string(ctx.cfg.long_vol_up),
             action_to_string(ctx.cfg.long_vol_down),
             action_to_string(ctx.cfg.both_press),
             action_to_string(ctx.cfg.double_vol_up),
             action_to_string(ctx.cfg.double_vol_down),
+            ctx.cfg.allow_when_screen_on ? 1 : 0,
             ctx.cfg.only_when_media_active ? 1 : 0,
             dispatch_mode_to_string(ctx.cfg.dispatch_mode));
 
@@ -727,14 +918,17 @@ int main(int argc, char **argv) {
             bool old_ext = ctx.cfg.include_external_devices;
             config_load_file(&ctx.cfg, ctx.config_path);
             gesture_update_config(&ctx.engine, &ctx.cfg);
+            ctx.screen_cache_valid = false;
+            ctx.media_cache_valid = false;
             log_msg(&ctx, false,
-                    "Config reloaded (enabled=%d, long_up=%s, long_down=%s, both=%s, dbl_up=%s, dbl_down=%s, only_media=%d, dispatch=%s)",
+                    "Config reloaded (enabled=%d, long_up=%s, long_down=%s, both=%s, dbl_up=%s, dbl_down=%s, allow_screen_on=%d, only_media=%d, dispatch=%s)",
                     ctx.cfg.enabled ? 1 : 0,
                     action_to_string(ctx.cfg.long_vol_up),
                     action_to_string(ctx.cfg.long_vol_down),
                     action_to_string(ctx.cfg.both_press),
                     action_to_string(ctx.cfg.double_vol_up),
                     action_to_string(ctx.cfg.double_vol_down),
+                    ctx.cfg.allow_when_screen_on ? 1 : 0,
                     ctx.cfg.only_when_media_active ? 1 : 0,
                     dispatch_mode_to_string(ctx.cfg.dispatch_mode));
             if (old_ext != ctx.cfg.include_external_devices) {
@@ -815,6 +1009,7 @@ int main(int argc, char **argv) {
                     }
                 } else {
                     if (ev.type == EV_KEY && ev.code == KEY_POWER) {
+                        ctx.screen_cache_valid = false;
                         gesture_on_power_key(&ctx.engine, ev.value, now);
                     }
                     /* Forward all non-volume events (including KEY_POWER & EV_SW) immediately */

@@ -148,7 +148,7 @@ cmd_set_config() {
     [ -z "$val" ] && continue
     case "$key" in
       enabled|long_vol_up|long_vol_down|both_press|double_vol_up|double_vol_down|\
-      long_press_ms|double_press_ms|both_chord_ms|only_when_media_active|\
+      long_press_ms|double_press_ms|both_chord_ms|allow_when_screen_on|only_when_media_active|\
       dispatch_mode|haptic_feedback|haptic_ms|include_external_devices|debug_log)
         if grep -qE "^${key}=" "$CONFIG_FILE" 2>/dev/null; then
           sed -i "s|^${key}=.*|${key}=${val}|" "$CONFIG_FILE"

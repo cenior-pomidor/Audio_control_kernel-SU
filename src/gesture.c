@@ -51,6 +51,11 @@ static void trigger_action(const GestureEngine *eng, MediaAction action) {
 static bool should_intercept(const GestureEngine *eng) {
     if (!eng->cfg.enabled) return false;
     if (eng->power_down) return false;
+    if (!eng->cfg.allow_when_screen_on && eng->cb.is_screen_on) {
+        if (eng->cb.is_screen_on(eng->cb.user_data)) {
+            return false;
+        }
+    }
     if (eng->cfg.only_when_media_active && eng->cb.is_media_active) {
         return eng->cb.is_media_active(eng->cb.user_data);
     }
