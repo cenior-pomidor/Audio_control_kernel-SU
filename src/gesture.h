@@ -51,8 +51,14 @@ typedef struct {
 void gesture_init(GestureEngine *eng, const AppConfig *cfg, GestureCallbacks cb);
 void gesture_update_config(GestureEngine *eng, const AppConfig *cfg);
 
-/* Returns true if an activity/timer is active (useful for wakelock decisions) */
+/* Reset all key slots to IDLE, releasing any keys currently in PASSTHROUGH */
+void gesture_reset(GestureEngine *eng);
+
+/* Returns true if any key slot is non-IDLE */
 bool gesture_is_busy(const GestureEngine *eng);
+
+/* Returns true only while a finite gesture timer (PENDING_HOLD / WAIT_DOUBLE) is running */
+bool gesture_has_active_timer(const GestureEngine *eng);
 
 /* Returns milliseconds until next deadline, or -1 if no timers active */
 int gesture_next_timeout_ms(const GestureEngine *eng, int64_t now_ms);

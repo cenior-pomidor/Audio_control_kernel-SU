@@ -47,7 +47,7 @@ cmd_start() {
     echo "error:binary_not_found"
     return 1
   fi
-  nohup "$BIN" --config "$CONFIG_FILE" --pidfile "$PID_FILE" --log "$LOG_FILE" >/dev/null 2>&1 &
+  nohup "$BIN" --config "$CONFIG_FILE" --pidfile "$PID_FILE" --log "$LOG_FILE" </dev/null >/dev/null 2>&1 &
   sleep 1
   pid="$(get_pid)"
   if [ -n "$pid" ]; then
@@ -63,6 +63,7 @@ cmd_stop() {
   pid="$(get_pid)"
   if [ -z "$pid" ]; then
     rm -f "$PID_FILE"
+    [ -w /sys/power/wake_unlock ] && printf '%s' "audio_control_ksu" > /sys/power/wake_unlock 2>/dev/null
     echo "stopped"
     return 0
   fi
@@ -76,6 +77,7 @@ cmd_stop() {
   if [ -d "/proc/$pid" ]; then
     kill -KILL "$pid" 2>/dev/null
   fi
+  [ -w /sys/power/wake_unlock ] && printf '%s' "audio_control_ksu" > /sys/power/wake_unlock 2>/dev/null
   rm -f "$PID_FILE"
   echo "stopped"
 }
@@ -170,11 +172,47 @@ cmd_reset_config() {
 }
 
 cmd_devices() {
+  ensure_config
   if [ -x "$BIN" ]; then
-    "$BIN" --list-devices
+    "$BIN" --config "$CONFIG_FILE" --list-devices
   else
     echo "Binary not found"
     return 1
+  fi
+}
+
+cmd_power_diag() {
+  pid="$(get_pid)"
+  if [ -n "$pid" ]; then
+    stat_tail="$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null)"
+    utime="$(printf '%s\n' "$stat_tail" | awk '{print $12}')"
+    stime="$(printf '%s\n' "$stat_tail" | awk '{print $13}')"
+    rss="$(grep '^VmRSS:' "/proc/$pid/status" 2>/dev/null | awk '{print $2, $3}')"
+    fds="$(ls "/proc/$pid/fd" 2>/dev/null | wc -l | tr -d '[:space:]')"
+    echo "daemon: running (pid=$pid, fds=${fds:-?}, rss=${rss:-?}, cpu_ticks=u:${utime:-?}/s:${stime:-?})"
+  else
+    echo "daemon: stopped"
+  fi
+
+  if [ -r /sys/power/wake_lock ]; then
+    wls="$(cat /sys/power/wake_lock 2>/dev/null)"
+    case " $wls " in
+      *" audio_control_ksu "*)
+        echo "wakelock(audio_control_ksu): ACTIVE"
+        ;;
+      *)
+        echo "wakelock(audio_control_ksu): released (OK)"
+        ;;
+    esac
+  else
+    echo "wakelock(audio_control_ksu): unreadable"
+  fi
+
+  if [ -r /sys/power/suspend_stats/success ]; then
+    s_ok="$(cat /sys/power/suspend_stats/success 2>/dev/null)"
+    s_fail="$(cat /sys/power/suspend_stats/fail 2>/dev/null)"
+    s_dev="$(cat /sys/power/suspend_stats/last_failed_dev 2>/dev/null | tr '\n' ' ')"
+    echo "deep_sleep: success=${s_ok:-?} fail=${s_fail:-?} last_failed_dev=${s_dev:-none}"
   fi
 }
 
@@ -224,11 +262,12 @@ case "$1" in
   set-config)   shift; cmd_set_config "$@" ;;
   reset-config) cmd_reset_config ;;
   devices)      cmd_devices ;;
+  power-diag)   cmd_power_diag ;;
   logs)         cmd_logs "$2" ;;
   clear-logs)   cmd_clear_logs ;;
   test-action)  cmd_test_action "$2" ;;
   *)
-    echo "Usage: $0 {start|stop|restart|reload|status|toggle|get-config|set-config k=v...|reset-config|devices|logs|clear-logs|test-action <act>}"
+    echo "Usage: $0 {start|stop|restart|reload|status|toggle|get-config|set-config k=v...|reset-config|devices|power-diag|logs|clear-logs|test-action <act>}"
     exit 1
     ;;
 esac

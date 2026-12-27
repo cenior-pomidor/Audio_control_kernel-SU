@@ -465,6 +465,84 @@ static void test_screen_off_only_and_allow_screen_on(void) {
     printf("[PASS] test_screen_off_only_and_allow_screen_on\n");
 }
 
+static void test_active_timer_and_reset(void) {
+    MockEnv m;
+    mock_reset(&m);
+    AppConfig cfg;
+    config_set_defaults(&cfg);
+
+    GestureEngine eng;
+    gesture_init(&eng, &cfg, make_cbs(&m));
+
+    /* Idle -> no active timer */
+    assert(!gesture_is_busy(&eng));
+    assert(!gesture_has_active_timer(&eng));
+
+    /* Screen ON passthrough -> busy while held, but NEVER has an active timer */
+    m.screen_on = true;
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 1, 1000);
+    assert(gesture_is_busy(&eng));
+    assert(!gesture_has_active_timer(&eng));
+    assert(gesture_next_timeout_ms(&eng, 1000) == -1);
+
+    /* Reset while key is in PASSTHROUGH must emit key UP and return to IDLE */
+    gesture_reset(&eng);
+    assert(!gesture_is_busy(&eng));
+    assert(!gesture_has_active_timer(&eng));
+    assert(m.emitted_key_count == 2);
+    assert(m.emitted_keys[0][0] == KEY_VOLUMEUP && m.emitted_keys[0][1] == 1);
+    assert(m.emitted_keys[1][0] == KEY_VOLUMEUP && m.emitted_keys[1][1] == 0);
+
+    /* Screen OFF hold -> active timer during PENDING_HOLD, clears once CONSUMED */
+    mock_reset(&m);
+    m.screen_on = false;
+    gesture_on_power_key(&eng, 1, 2000);
+    assert(gesture_is_busy(&eng));
+    assert(gesture_has_active_timer(&eng));
+    assert(gesture_next_timeout_ms(&eng, 2000) == 400);
+
+    gesture_tick(&eng, 2400);
+    assert(m.triggered_action_count == 1);
+    assert(m.triggered_actions[0] == ACTION_PLAY_PAUSE);
+    /* Even if KEY_POWER release is lost (stays CONSUMED), timer is inactive -> no wakelock leak */
+    assert(gesture_is_busy(&eng));
+    assert(!gesture_has_active_timer(&eng));
+    assert(gesture_next_timeout_ms(&eng, 2400) == -1);
+
+    /* Reset clears stuck CONSUMED state and power_down without emitting spurious keys */
+    gesture_reset(&eng);
+    assert(!gesture_is_busy(&eng));
+    assert(!gesture_has_active_timer(&eng));
+    assert(eng.power_down == false);
+    assert(m.emitted_key_count == 0);
+
+    /* Subsequent gestures work cleanly after reset */
+    gesture_on_volume_key(&eng, KEY_VOLUMEDOWN, 1, 3000);
+    assert(gesture_has_active_timer(&eng));
+    gesture_tick(&eng, 3400);
+    assert(m.triggered_action_count == 2);
+    assert(m.triggered_actions[1] == ACTION_PREV);
+    assert(!gesture_has_active_timer(&eng));
+
+    /* Double-tap WAIT_DOUBLE counts as an active timer until flushed */
+    mock_reset(&m);
+    cfg.long_vol_up = ACTION_NONE;
+    cfg.double_vol_up = ACTION_NEXT;
+    gesture_update_config(&eng, &cfg);
+    gesture_reset(&eng);
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 1, 4000);
+    assert(gesture_has_active_timer(&eng));
+    gesture_on_volume_key(&eng, KEY_VOLUMEUP, 0, 4060);
+    assert(gesture_has_active_timer(&eng));
+    assert(gesture_next_timeout_ms(&eng, 4060) == 300);
+    gesture_tick(&eng, 4360);
+    assert(!gesture_has_active_timer(&eng));
+    assert(!gesture_is_busy(&eng));
+    assert(m.emitted_tap_count == 1);
+
+    printf("[PASS] test_active_timer_and_reset\n");
+}
+
 int main(void) {
     test_config_parsing();
     test_short_tap_passthrough();
@@ -475,6 +553,7 @@ int main(void) {
     test_power_long_press_and_short_tap();
     test_only_when_media_active_and_disabled();
     test_screen_off_only_and_allow_screen_on();
+    test_active_timer_and_reset();
     printf("All gesture & config unit tests passed!\n");
     return 0;
 }

@@ -114,11 +114,40 @@ void gesture_update_config(GestureEngine *eng, const AppConfig *cfg) {
     eng->cfg = *cfg;
 }
 
+static void reset_slot(const GestureEngine *eng, KeySlot *slot) {
+    if (slot->state == KEY_STATE_PASSTHROUGH) {
+        emit_key(eng, slot->code, 0);
+    }
+    slot->state = KEY_STATE_IDLE;
+    slot->press_time_ms = 0;
+    slot->deadline_ms = 0;
+}
+
+void gesture_reset(GestureEngine *eng) {
+    if (!eng) return;
+    reset_slot(eng, &eng->vol_up);
+    reset_slot(eng, &eng->vol_down);
+    reset_slot(eng, &eng->power);
+    eng->power_down = false;
+}
+
 bool gesture_is_busy(const GestureEngine *eng) {
     if (!eng) return false;
     return eng->vol_up.state != KEY_STATE_IDLE ||
            eng->vol_down.state != KEY_STATE_IDLE ||
            eng->power.state != KEY_STATE_IDLE;
+}
+
+static bool slot_has_timer(const KeySlot *slot) {
+    return slot->state == KEY_STATE_PENDING_HOLD ||
+           slot->state == KEY_STATE_WAIT_DOUBLE;
+}
+
+bool gesture_has_active_timer(const GestureEngine *eng) {
+    if (!eng) return false;
+    return slot_has_timer(&eng->vol_up) ||
+           slot_has_timer(&eng->vol_down) ||
+           slot_has_timer(&eng->power);
 }
 
 static void consider_deadline(const KeySlot *slot, int64_t now_ms, int *min_ms) {

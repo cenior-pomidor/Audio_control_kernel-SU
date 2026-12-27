@@ -216,16 +216,20 @@
 
   async function loadDiagnostics() {
     const devBox = document.getElementById("devices-box");
+    const powerBox = document.getElementById("power-box");
     const logBox = document.getElementById("logs-box");
     try {
-      const [devs, logs] = await Promise.all([
+      const [devs, power, logs] = await Promise.all([
         ksuExec(`sh "${CTRL}" devices`),
+        ksuExec(`sh "${CTRL}" power-diag`),
         ksuExec(`sh "${CTRL}" logs 60`)
       ]);
       devBox.textContent = devs.stdout.trim() || "(устройства не найдены)";
+      if (powerBox) powerBox.textContent = power.stdout.trim() || "(нет данных)";
       logBox.textContent = logs.stdout.trim() || "(лог пуст)";
     } catch (_) {
       devBox.textContent = "Недоступно вне KernelSU Manager";
+      if (powerBox) powerBox.textContent = "Недоступно вне KernelSU Manager";
       logBox.textContent = "Недоступно вне KernelSU Manager";
     }
   }

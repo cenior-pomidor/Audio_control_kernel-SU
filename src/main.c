@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -23,12 +24,16 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VIRTUAL_DEV_NAME "volmedia_virtual"
-#define WAKELOCK_NAME    "audio_control_ksu"
-#define MAX_INPUT_DEVS   32
-#define WAKELOCK_HOLD_MS 1500
-#define MEDIA_CACHE_MS   300
-#define SCREEN_CACHE_MS  250
+#define VIRTUAL_DEV_NAME     "volmedia_virtual"
+#define WAKELOCK_NAME        "audio_control_ksu"
+#define MAX_INPUT_DEVS       32
+#define WAKELOCK_HOLD_MS     1200
+#define WAKELOCK_TAP_HOLD_MS 250
+#define WAKELOCK_MAX_HOLD_MS 3500
+#define MEDIA_CACHE_MS       300
+#define SCREEN_CACHE_MS      250
+#define RESCAN_MIN_BACKOFF_S 2
+#define RESCAN_MAX_BACKOFF_S 60
 
 #define BITS_PER_LONG (sizeof(unsigned long) * 8)
 #define NBITS(x)      ((((x) - 1) / BITS_PER_LONG) + 1)
@@ -52,6 +57,8 @@ typedef struct {
     char pid_path[256];
     char log_path[256];
 
+    int pid_lock_fd;
+
     InputDevice devs[MAX_INPUT_DEVS];
     int dev_count;
     int uinput_fd;
@@ -59,7 +66,9 @@ typedef struct {
     GestureEngine engine;
 
     bool wakelock_held;
+    bool wakelock_post_event;
     int64_t wakelock_until_ms;
+    int64_t wakelock_kernel_until_ms;
 
     bool media_cache_valid;
     int64_t media_cache_time_ms;
@@ -83,7 +92,13 @@ static void handle_signal(int sig) {
 
 static int64_t monotonic_ms(void) {
     struct timespec ts;
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+    }
+#else
     clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
@@ -122,30 +137,78 @@ static void log_msg(const DaemonCtx *ctx, bool is_debug, const char *fmt, ...) {
     if (fp) fclose(fp);
 }
 
-static void write_sysfs(const char *path, const char *val) {
+static bool write_sysfs(const char *path, const char *val) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    ssize_t unused = write(fd, val, strlen(val));
-    (void)unused;
+    if (fd < 0) return false;
+    size_t len = strlen(val);
+    ssize_t wr = write(fd, val, len);
     close(fd);
+    return wr == (ssize_t)len;
 }
 
-static void wakelock_acquire(DaemonCtx *ctx, int64_t now_ms, int hold_ms) {
-    if (!ctx->wakelock_held) {
-        write_sysfs("/sys/power/wake_lock", WAKELOCK_NAME);
-        ctx->wakelock_held = true;
+static void wakelock_force_unlock(void) {
+    write_sysfs("/sys/power/wake_unlock", WAKELOCK_NAME);
+}
+
+static bool wakelock_write_timed(int timeout_ms) {
+    if (timeout_ms < 200) timeout_ms = 200;
+    if (timeout_ms > WAKELOCK_MAX_HOLD_MS + 500) {
+        timeout_ms = WAKELOCK_MAX_HOLD_MS + 500;
     }
-    int64_t until = now_ms + hold_ms;
-    if (until > ctx->wakelock_until_ms) {
-        ctx->wakelock_until_ms = until;
-    }
+    unsigned long long timeout_ns = (unsigned long long)timeout_ms * 1000000ULL;
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s %llu\n", WAKELOCK_NAME, timeout_ns);
+    return write_sysfs("/sys/power/wake_lock", buf);
 }
 
 static void wakelock_release(DaemonCtx *ctx) {
     if (ctx->wakelock_held) {
         write_sysfs("/sys/power/wake_unlock", WAKELOCK_NAME);
         ctx->wakelock_held = false;
+        ctx->wakelock_post_event = false;
         ctx->wakelock_until_ms = 0;
+        ctx->wakelock_kernel_until_ms = 0;
+    }
+}
+
+static void wakelock_acquire(DaemonCtx *ctx, int64_t now_ms, int hold_ms, bool is_post_event) {
+    if (hold_ms < 50) hold_ms = 50;
+    if (hold_ms > WAKELOCK_MAX_HOLD_MS) hold_ms = WAKELOCK_MAX_HOLD_MS;
+
+    int64_t until = now_ms + hold_ms;
+    if (!ctx->wakelock_held || until > ctx->wakelock_until_ms) {
+        ctx->wakelock_until_ms = until;
+    }
+    if (is_post_event) {
+        ctx->wakelock_post_event = true;
+    }
+
+    int64_t target_ms = ctx->wakelock_until_ms - now_ms;
+    if (target_ms < 50) target_ms = 50;
+    if (target_ms > WAKELOCK_MAX_HOLD_MS) target_ms = WAKELOCK_MAX_HOLD_MS;
+
+    if (!ctx->wakelock_held || ctx->wakelock_kernel_until_ms < ctx->wakelock_until_ms + 150) {
+        int kernel_ms = (int)target_ms + 500;
+        if (wakelock_write_timed(kernel_ms)) {
+            ctx->wakelock_held = true;
+            ctx->wakelock_kernel_until_ms = now_ms + kernel_ms;
+        }
+    }
+}
+
+static void wakelock_trim(DaemonCtx *ctx, int64_t now_ms, int max_rem_ms) {
+    if (!ctx->wakelock_held) return;
+    if (max_rem_ms <= 0) {
+        wakelock_release(ctx);
+        return;
+    }
+    int64_t cap = now_ms + max_rem_ms;
+    if (ctx->wakelock_until_ms > cap) {
+        ctx->wakelock_until_ms = cap;
+        int kernel_ms = max_rem_ms + 300;
+        if (wakelock_write_timed(kernel_ms)) {
+            ctx->wakelock_kernel_until_ms = now_ms + kernel_ms;
+        }
     }
 }
 
@@ -217,23 +280,36 @@ static const char *action_to_android_keycode(MediaAction action) {
     }
 }
 
+static void close_nonstd_fds(void) {
+    for (int fd = 3; fd < 128; fd++) {
+        close(fd);
+    }
+}
+
+static void redirect_std_to_devnull(void) {
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, STDIN_FILENO);
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+        if (devnull > 2) close(devnull);
+    }
+}
+
 /* Run an executable synchronously in a child process; returns exit code or -1 */
 static int exec_wait(const char *path, char *const argv[]) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > 2) close(devnull);
-        }
+        alarm(5);
+        redirect_std_to_devnull();
         execv(path, argv);
         _exit(127);
     }
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return -1;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return -1;
 }
@@ -243,11 +319,16 @@ static void trigger_haptic_async(int duration_ms) {
     pid_t pid = fork();
     if (pid < 0) return;
     if (pid > 0) {
-        waitpid(pid, NULL, 0);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        }
         return;
     }
     pid_t grand = fork();
     if (grand != 0) _exit(0);
+
+    close_nonstd_fds();
+    redirect_std_to_devnull();
+    alarm(5);
 
     char ms_buf[16];
     snprintf(ms_buf, sizeof(ms_buf), "%d", duration_ms);
@@ -290,11 +371,16 @@ static void dispatch_cmd_async(MediaAction action, DispatchMode mode) {
     pid_t pid = fork();
     if (pid < 0) return;
     if (pid > 0) {
-        waitpid(pid, NULL, 0);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        }
         return;
     }
     pid_t grand = fork();
     if (grand != 0) _exit(0);
+
+    close_nonstd_fds();
+    redirect_std_to_devnull();
+    alarm(5);
 
     const char *ms_arg = action_to_media_session_arg(action);
     const char *kc_arg = action_to_android_keycode(action);
@@ -324,7 +410,7 @@ static void dispatch_cmd_async(MediaAction action, DispatchMode mode) {
 
 static FILE *exec_read_stdout(const char *path, char *const argv[], pid_t *out_pid) {
     int pipefd[2];
-    if (pipe(pipefd) < 0) return NULL;
+    if (pipe2(pipefd, O_CLOEXEC) < 0) return NULL;
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -334,6 +420,7 @@ static FILE *exec_read_stdout(const char *path, char *const argv[], pid_t *out_p
     }
     if (pid == 0) {
         signal(SIGPIPE, SIG_DFL);
+        alarm(3);
         close(pipefd[0]);
         dup2(pipefd[1], STDOUT_FILENO);
         close(pipefd[1]);
@@ -432,27 +519,33 @@ static int read_int_file(const char *path, int *out_val) {
 
 static int query_screen_on_sysfs(void) {
     int val = 0;
-    if (read_int_file("/sys/class/leds/lcd-backlight/brightness", &val) == 0) {
-        return val > 0 ? 1 : 0;
-    }
+    bool found = false;
 
     DIR *dir = opendir("/sys/class/backlight");
-    if (!dir) return -1;
-
-    int result = -1;
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
-        char bpath[320];
-        int n = snprintf(bpath, sizeof(bpath), "/sys/class/backlight/%s/brightness", ent->d_name);
-        if (n <= 0 || (size_t)n >= sizeof(bpath)) continue;
-        if (read_int_file(bpath, &val) == 0) {
-            result = (val > 0) ? 1 : 0;
-            break;
+    if (dir) {
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            char bpath[320];
+            int n = snprintf(bpath, sizeof(bpath), "/sys/class/backlight/%s/brightness", ent->d_name);
+            if (n <= 0 || (size_t)n >= sizeof(bpath)) continue;
+            if (read_int_file(bpath, &val) == 0) {
+                found = true;
+                if (val > 0) {
+                    closedir(dir);
+                    return 1;
+                }
+            }
         }
+        closedir(dir);
     }
-    closedir(dir);
-    return result;
+
+    if (read_int_file("/sys/class/leds/lcd-backlight/brightness", &val) == 0) {
+        found = true;
+        if (val > 0) return 1;
+    }
+
+    return found ? 0 : -1;
 }
 
 static bool query_screen_on_system(void) {
@@ -492,8 +585,10 @@ static bool query_screen_on_system(void) {
 }
 
 static bool query_media_active_system(void) {
-    /* Fast check via dumpsys audio for active playback tracks or media_session state=3 (PLAYING) */
-    FILE *fp = popen("/system/bin/dumpsys media_session 2>/dev/null", "r");
+    /* Direct exec without shell; SIGPIPE terminates dumpsys immediately on match */
+    pid_t pid = -1;
+    char *argv_ms[] = { "/system/bin/dumpsys", "media_session", NULL };
+    FILE *fp = exec_read_stdout("/system/bin/dumpsys", argv_ms, &pid);
     if (fp) {
         char line[512];
         bool playing = false;
@@ -505,11 +600,13 @@ static bool query_media_active_system(void) {
                 break;
             }
         }
-        pclose(fp);
+        exec_read_close(fp, pid);
         if (playing) return true;
     }
 
-    fp = popen("/system/bin/dumpsys audio 2>/dev/null", "r");
+    pid = -1;
+    char *argv_audio[] = { "/system/bin/dumpsys", "audio", NULL };
+    fp = exec_read_stdout("/system/bin/dumpsys", argv_audio, &pid);
     if (fp) {
         char line[512];
         bool active = false;
@@ -520,7 +617,7 @@ static bool query_media_active_system(void) {
                 break;
             }
         }
-        pclose(fp);
+        exec_read_close(fp, pid);
         if (active) return true;
     }
 
@@ -538,12 +635,20 @@ static void cb_emit_tap(void *user_data, int code) {
     DaemonCtx *ctx = (DaemonCtx *)user_data;
     log_msg(ctx, true, "uinput tap key=%d", code);
     uinput_tap_key(ctx->uinput_fd, (uint16_t)code);
+    /* Keep only a brief grace hold when waking/tapping from an active timer */
+    if (ctx->wakelock_held && !ctx->wakelock_post_event) {
+        ctx->wakelock_post_event = true;
+        wakelock_trim(ctx, monotonic_ms(), WAKELOCK_TAP_HOLD_MS);
+    }
 }
 
 static void cb_trigger_action(void *user_data, MediaAction action) {
     DaemonCtx *ctx = (DaemonCtx *)user_data;
     int64_t now = monotonic_ms();
-    wakelock_acquire(ctx, now, WAKELOCK_HOLD_MS);
+    int hold_ms = (ctx->cfg.dispatch_mode == DISPATCH_UINPUT && !ctx->cfg.haptic_feedback)
+                      ? WAKELOCK_TAP_HOLD_MS
+                      : WAKELOCK_HOLD_MS;
+    wakelock_acquire(ctx, now, hold_ms, true);
 
     log_msg(ctx, false, "Action triggered: %s (mode=%s)",
             action_to_string(action),
@@ -607,30 +712,92 @@ static bool str_contains_icase(const char *haystack, const char *needle) {
     return false;
 }
 
-static bool is_dedicated_power_key_device(int fd, const char *name,
-                                          const unsigned long *key_bits) {
+static const char *classify_device_skip_reason(int fd, const char *name, uint16_t bustype,
+                                               const unsigned long *key_bits,
+                                               bool has_up, bool has_down,
+                                               bool include_external, bool allow_power_only) {
+#ifdef BUS_VIRTUAL
+    if (bustype == BUS_VIRTUAL) {
+        return "virtual_bus";
+    }
+#endif
+
+    bool ext = is_external_bus(bustype);
+    if (ext && !include_external) {
+        return "external_bus";
+    }
+
     unsigned long ev_bits[NBITS(EV_MAX + 1)];
     memset(ev_bits, 0, sizeof(ev_bits));
     if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0) {
-        return false;
+        return "evbit_error";
     }
-    /* Never grab touchscreens, sensors, pointers, headsets, or full keyboards */
+
+    /* Never grab touchscreens, touchpads, sensors, pointers, or joysticks */
     if (TEST_BIT(EV_ABS, ev_bits) || TEST_BIT(EV_REL, ev_bits)) {
-        return false;
+        return "has_abs_or_rel";
     }
-    if (TEST_BIT(KEY_A, key_bits) || TEST_BIT(KEY_MEDIA, key_bits)) {
-        return false;
+
+    /* Never grab full alphanumeric keyboards */
+    if (TEST_BIT(KEY_A, key_bits)) {
+        return "full_keyboard";
     }
-    static const char *const blocked[] = {
-        "touch", "finger", "fpc", "goodix", "focal", "synaptics",
-        "atmel", "headset", "jack", "h2w", "hall", "lid", "sensor"
-    };
-    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
-        if (str_contains_icase(name, blocked[i])) {
-            return false;
+
+    if (!ext) {
+        /* Internal audio headset / inline remotes expose media/voice keys or jack switches */
+        if (TEST_BIT(KEY_MEDIA, key_bits)
+#ifdef KEY_VOICECOMMAND
+            || TEST_BIT(KEY_VOICECOMMAND, key_bits)
+#endif
+        ) {
+            return "headset_or_media_remote";
+        }
+
+        unsigned long sw_bits[NBITS(SW_MAX + 1)];
+        memset(sw_bits, 0, sizeof(sw_bits));
+        if (ioctl(fd, EVIOCGBIT(EV_SW, sizeof(sw_bits)), sw_bits) >= 0) {
+            if (
+#ifdef SW_HEADPHONE_INSERT
+                TEST_BIT(SW_HEADPHONE_INSERT, sw_bits) ||
+#endif
+#ifdef SW_MICROPHONE_INSERT
+                TEST_BIT(SW_MICROPHONE_INSERT, sw_bits) ||
+#endif
+#ifdef SW_LINEOUT_INSERT
+                TEST_BIT(SW_LINEOUT_INSERT, sw_bits) ||
+#endif
+#ifdef SW_JACK_PHYSICAL_INSERT
+                TEST_BIT(SW_JACK_PHYSICAL_INSERT, sw_bits) ||
+#endif
+                false) {
+                return "headset_switch";
+            }
+        }
+
+        static const char *const blocked[] = {
+            "touch", "ts_", "_ts", "tpd",
+            "finger", "fpc", "goodix", "focal", "synaptics", "atmel",
+            "silead", "egis", "qbt", "chipone", "jiiov", "cdfinger",
+            "gf_input", "biometric", "_fp", "-fp", "fp_",
+            "uinput", "virtual", "uhid",
+            "headset", "jack", "h2w", "accdet", "snd-card", "snd_card",
+            "codec", "audio", "avrcp",
+            "hall", "lid", "sensor", "prox", "sar",
+            "stylus", "wacom", "spen", "cover", "flip",
+            "haptic", "vibrator", "charger", "battery", "thermal", "modem", "typec"
+        };
+        for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
+            if (str_contains_icase(name, blocked[i])) {
+                return "blocked_name";
+            }
         }
     }
-    return true;
+
+    if (!has_up && !has_down && !allow_power_only) {
+        return "long_power_disabled";
+    }
+
+    return NULL;
 }
 
 static void close_devices(DaemonCtx *ctx) {
@@ -693,31 +860,35 @@ static int scan_devices(DaemonCtx *ctx, bool list_only) {
         bool has_down = TEST_BIT(KEY_VOLUMEDOWN, key_bits) != 0;
         bool has_pwr = TEST_BIT(KEY_POWER, key_bits) != 0;
 
-        bool is_vol_dev = has_up || has_down;
-        bool is_pwr_dev = !is_vol_dev && has_pwr && is_dedicated_power_key_device(fd, name, key_bits);
-
-        if (!is_vol_dev && !is_pwr_dev) {
+        if (!has_up && !has_down && !has_pwr) {
             close(fd);
             continue;
         }
 
         bool ext = is_external_bus(id.bustype);
+        const char *skip_reason = classify_device_skip_reason(
+            fd, name, id.bustype, key_bits,
+            has_up, has_down,
+            ctx->cfg.include_external_devices,
+            ctx->cfg.long_power != ACTION_NONE);
+
         if (list_only) {
-            printf("%s | name=\"%s\" | bus=0x%04x%s | vol_up=%d vol_down=%d power=%d\n",
-                   path, name, id.bustype, ext ? " (external)" : " (internal)",
-                   has_up, has_down, has_pwr);
+            if (skip_reason) {
+                printf("%s | name=\"%s\" | bus=0x%04x%s | vol_up=%d vol_down=%d power=%d | [SKIP:%s]\n",
+                       path, name, id.bustype, ext ? " (external)" : " (internal)",
+                       has_up, has_down, has_pwr, skip_reason);
+            } else {
+                printf("%s | name=\"%s\" | bus=0x%04x%s | vol_up=%d vol_down=%d power=%d | [GRAB]\n",
+                       path, name, id.bustype, ext ? " (external)" : " (internal)",
+                       has_up, has_down, has_pwr);
+            }
             close(fd);
             continue;
         }
 
-        if (ext && !ctx->cfg.include_external_devices) {
-            log_msg(ctx, true, "Skipping external device %s (%s, bus=0x%04x)", path, name, id.bustype);
-            close(fd);
-            continue;
-        }
-
-        if (is_pwr_dev && ctx->cfg.long_power == ACTION_NONE) {
-            log_msg(ctx, true, "Skipping power-only device %s (%s) since long_power=none", path, name);
+        if (skip_reason) {
+            log_msg(ctx, true, "Skipping %s (%s, bus=0x%04x): %s",
+                    path, name, id.bustype, skip_reason);
             close(fd);
             continue;
         }
@@ -839,16 +1010,69 @@ static int setup_uinput(DaemonCtx *ctx) {
         return -1;
     }
 
+#ifdef EVIOCGSW
+    if (any_sw) {
+        unsigned long sw_state[NBITS(SW_MAX + 1)];
+        bool sent_sw = false;
+        for (int i = 0; i < ctx->dev_count; i++) {
+            memset(sw_state, 0, sizeof(sw_state));
+            if (ioctl(ctx->devs[i].fd, EVIOCGSW(sizeof(sw_state)), sw_state) >= 0) {
+                for (int s = 0; s <= SW_MAX; s++) {
+                    if (TEST_BIT(s, combined_sw) && TEST_BIT(s, sw_state)) {
+                        uinput_send_event(ufd, EV_SW, (uint16_t)s, 1);
+                        sent_sw = true;
+                    }
+                }
+            }
+        }
+        if (sent_sw) {
+            uinput_send_event(ufd, EV_SYN, SYN_REPORT, 0);
+        }
+    }
+#endif
+
     ctx->uinput_fd = ufd;
     return 0;
 }
 
-static int open_and_grab_all(DaemonCtx *ctx) {
+static void release_runtime_resources(DaemonCtx *ctx) {
+    gesture_reset(&ctx->engine);
+    wakelock_release(ctx);
     close_devices(ctx);
+}
+
+static int open_and_grab_all(DaemonCtx *ctx) {
+    release_runtime_resources(ctx);
 
     int count = scan_devices(ctx, false);
     if (count <= 0) {
-        log_msg(ctx, false, "No volume key input devices found");
+        log_msg(ctx, false, "No hardware volume/power key input devices found");
+        return -1;
+    }
+
+    /* Grab devices BEFORE creating uinput so a busy node never causes uinput thrashing */
+    int kept = 0;
+    for (int i = 0; i < ctx->dev_count; i++) {
+        if (ioctl(ctx->devs[i].fd, EVIOCGRAB, 1) < 0) {
+            log_msg(ctx, false, "Warning: failed to grab %s (%s): %s — skipping device",
+                    ctx->devs[i].path, ctx->devs[i].name, strerror(errno));
+            close(ctx->devs[i].fd);
+            ctx->devs[i].fd = -1;
+            continue;
+        }
+        ctx->devs[i].grabbed = true;
+        if (kept != i) {
+            ctx->devs[kept] = ctx->devs[i];
+        }
+        log_msg(ctx, false, "Grabbed %s (%s) [vol_up=%d vol_down=%d power=%d]",
+                ctx->devs[kept].path, ctx->devs[kept].name,
+                ctx->devs[kept].has_vol_up, ctx->devs[kept].has_vol_down, ctx->devs[kept].has_power);
+        kept++;
+    }
+    ctx->dev_count = kept;
+
+    if (ctx->dev_count == 0) {
+        log_msg(ctx, false, "Failed to grab any input device");
         return -1;
     }
 
@@ -857,28 +1081,61 @@ static int open_and_grab_all(DaemonCtx *ctx) {
         return -1;
     }
 
-    for (int i = 0; i < ctx->dev_count; i++) {
-        if (ioctl(ctx->devs[i].fd, EVIOCGRAB, 1) < 0) {
-            log_msg(ctx, false, "Failed to grab %s (%s): %s",
-                    ctx->devs[i].path, ctx->devs[i].name, strerror(errno));
-            close_devices(ctx);
-            return -1;
-        }
-        ctx->devs[i].grabbed = true;
-        log_msg(ctx, false, "Grabbed %s (%s) [vol_up=%d vol_down=%d power=%d]",
-                ctx->devs[i].path, ctx->devs[i].name,
-                ctx->devs[i].has_vol_up, ctx->devs[i].has_vol_down, ctx->devs[i].has_power);
-    }
-
     return 0;
 }
 
-static void write_pidfile(const char *path) {
-    if (!path || path[0] == '\0') return;
-    FILE *fp = fopen(path, "w");
-    if (!fp) return;
-    fprintf(fp, "%d\n", (int)getpid());
-    fclose(fp);
+static int acquire_pidfile_lock(DaemonCtx *ctx) {
+    if (ctx->pid_path[0] == '\0') return 0;
+
+    int fd = open(ctx->pid_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        log_msg(ctx, false, "Warning: cannot open pidfile %s: %s", ctx->pid_path, strerror(errno));
+        return 0;
+    }
+
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+            log_msg(ctx, false, "Another volmedia_daemon instance is already running (%s locked), exiting",
+                    ctx->pid_path);
+            close(fd);
+            return -1;
+        }
+    }
+
+    if (ftruncate(fd, 0) == 0) {
+        char pbuf[32];
+        int n = snprintf(pbuf, sizeof(pbuf), "%d\n", (int)getpid());
+        if (n > 0) {
+            ssize_t unused = write(fd, pbuf, (size_t)n);
+            (void)unused;
+        }
+    }
+
+    ctx->pid_lock_fd = fd;
+    return 0;
+}
+
+static void release_pidfile_lock(DaemonCtx *ctx) {
+    if (ctx->pid_path[0] != '\0') {
+        unlink(ctx->pid_path);
+    }
+    if (ctx->pid_lock_fd >= 0) {
+        close(ctx->pid_lock_fd);
+        ctx->pid_lock_fd = -1;
+    }
+}
+
+static void interruptible_sleep_s(int seconds) {
+    if (seconds <= 0 || g_stop || g_reload) return;
+    int64_t end_ms = monotonic_ms() + (int64_t)seconds * 1000LL;
+    while (!g_stop && !g_reload) {
+        int64_t rem = end_ms - monotonic_ms();
+        if (rem <= 0) break;
+        if (rem > 60000) rem = 60000;
+        int ret = poll(NULL, 0, (int)rem);
+        if (ret < 0 && errno == EINTR) continue;
+        if (ret == 0) break;
+    }
 }
 
 static void print_usage(const char *prog) {
@@ -886,7 +1143,7 @@ static void print_usage(const char *prog) {
            "  --config <path>   Path to config file (default: /data/adb/audio_control_ksu/config.conf)\n"
            "  --pidfile <path>  Path to PID file (default: /data/adb/audio_control_ksu/daemon.pid)\n"
            "  --log <path>      Path to log file (default: /data/adb/audio_control_ksu/daemon.log)\n"
-           "  --list-devices    List detected volume input devices and exit\n"
+           "  --list-devices    List detected input devices and grab/skip status\n"
            "  --help            Show this help\n",
            prog);
 }
@@ -895,6 +1152,7 @@ int main(int argc, char **argv) {
     DaemonCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.uinput_fd = -1;
+    ctx.pid_lock_fd = -1;
     snprintf(ctx.config_path, sizeof(ctx.config_path), "%s", "/data/adb/audio_control_ksu/config.conf");
     snprintf(ctx.pid_path, sizeof(ctx.pid_path), "%s", "/data/adb/audio_control_ksu/daemon.pid");
     snprintf(ctx.log_path, sizeof(ctx.log_path), "%s", "/data/adb/audio_control_ksu/daemon.log");
@@ -915,13 +1173,15 @@ int main(int argc, char **argv) {
         }
     }
 
+    config_load_file(&ctx.cfg, ctx.config_path);
+
     if (list_only) {
         ctx.log_path[0] = '\0';
         scan_devices(&ctx, true);
         return 0;
     }
 
-    config_load_file(&ctx.cfg, ctx.config_path);
+    (void)setsid();
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -932,7 +1192,12 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    write_pidfile(ctx.pid_path);
+    if (acquire_pidfile_lock(&ctx) < 0) {
+        return 0;
+    }
+
+    /* Clear any stale kernel wakelock left behind by an unclean previous exit */
+    wakelock_force_unlock();
 
     GestureCallbacks cbs = {
         .user_data = &ctx,
@@ -957,21 +1222,21 @@ int main(int argc, char **argv) {
             ctx.cfg.only_when_media_active ? 1 : 0,
             dispatch_mode_to_string(ctx.cfg.dispatch_mode));
 
-    /* Wait until volume input devices are available (e.g. during early boot) */
-    while (!g_stop && open_and_grab_all(&ctx) < 0) {
-        sleep(2);
-    }
-
+    int rescan_backoff_s = RESCAN_MIN_BACKOFF_S;
+    bool paused_logged = false;
     struct pollfd pfds[MAX_INPUT_DEVS];
+
     while (!g_stop) {
         if (g_reload) {
             g_reload = 0;
+            bool old_enabled = ctx.cfg.enabled;
             bool old_ext = ctx.cfg.include_external_devices;
             bool old_need_pwr = (ctx.cfg.long_power != ACTION_NONE);
             config_load_file(&ctx.cfg, ctx.config_path);
             gesture_update_config(&ctx.engine, &ctx.cfg);
             ctx.screen_cache_valid = false;
             ctx.media_cache_valid = false;
+            rescan_backoff_s = RESCAN_MIN_BACKOFF_S;
             log_msg(&ctx, false,
                     "Config reloaded (enabled=%d, long_up=%s, long_down=%s, long_pwr=%s, both=%s, dbl_up=%s, dbl_down=%s, allow_screen_on=%d, only_media=%d, dispatch=%s)",
                     ctx.cfg.enabled ? 1 : 0,
@@ -985,21 +1250,66 @@ int main(int argc, char **argv) {
                     ctx.cfg.only_when_media_active ? 1 : 0,
                     dispatch_mode_to_string(ctx.cfg.dispatch_mode));
             bool new_need_pwr = (ctx.cfg.long_power != ACTION_NONE);
-            if (old_ext != ctx.cfg.include_external_devices || old_need_pwr != new_need_pwr) {
-                open_and_grab_all(&ctx);
+            if (!ctx.cfg.enabled) {
+                if (ctx.dev_count > 0 || ctx.uinput_fd >= 0) {
+                    release_runtime_resources(&ctx);
+                }
+                paused_logged = false;
+            } else if (!old_enabled || old_ext != ctx.cfg.include_external_devices ||
+                       old_need_pwr != new_need_pwr) {
+                if (open_and_grab_all(&ctx) == 0) {
+                    rescan_backoff_s = RESCAN_MIN_BACKOFF_S;
+                }
+            }
+        }
+
+        /* When disabled, release all grabs/uinput and sleep with zero wakeups */
+        if (!ctx.cfg.enabled) {
+            if (ctx.dev_count > 0 || ctx.uinput_fd >= 0 || ctx.wakelock_held) {
+                release_runtime_resources(&ctx);
+            }
+            if (!paused_logged) {
+                log_msg(&ctx, false, "Paused (enabled=0): released input devices");
+                paused_logged = true;
+            }
+            int pret = poll(NULL, 0, -1);
+            if (pret < 0 && errno != EINTR) {
+                interruptible_sleep_s(2);
+            }
+            continue;
+        }
+        paused_logged = false;
+
+        /* Acquire input devices with exponential backoff if none are currently open */
+        if (ctx.dev_count <= 0 || ctx.uinput_fd < 0) {
+            if (open_and_grab_all(&ctx) == 0) {
+                rescan_backoff_s = RESCAN_MIN_BACKOFF_S;
+            } else {
+                interruptible_sleep_s(rescan_backoff_s);
+                rescan_backoff_s *= 2;
+                if (rescan_backoff_s > RESCAN_MAX_BACKOFF_S) {
+                    rescan_backoff_s = RESCAN_MAX_BACKOFF_S;
+                }
+                continue;
             }
         }
 
         int64_t now = monotonic_ms();
         gesture_tick(&ctx.engine, now);
 
-        /* Release wakelock once idle and hold window expired */
-        if (ctx.wakelock_held && !gesture_is_busy(&ctx.engine) && now >= ctx.wakelock_until_ms) {
+        bool has_timer = gesture_has_active_timer(&ctx.engine);
+        if (has_timer) {
+            int next_t = gesture_next_timeout_ms(&ctx.engine, now);
+            if (next_t >= 0) {
+                wakelock_acquire(&ctx, now, next_t + 300, false);
+            }
+        } else if (ctx.wakelock_held &&
+                   (!ctx.wakelock_post_event || now >= ctx.wakelock_until_ms)) {
             wakelock_release(&ctx);
         }
 
         int timeout_ms = gesture_next_timeout_ms(&ctx.engine, now);
-        if (ctx.wakelock_held && !gesture_is_busy(&ctx.engine)) {
+        if (ctx.wakelock_held && !has_timer) {
             int64_t wl_rem = ctx.wakelock_until_ms - now;
             if (wl_rem < 0) wl_rem = 0;
             if (timeout_ms < 0 || (int)wl_rem < timeout_ms) {
@@ -1017,7 +1327,7 @@ int main(int argc, char **argv) {
         if (ret < 0) {
             if (errno == EINTR) continue;
             log_msg(&ctx, false, "poll() error: %s", strerror(errno));
-            sleep(1);
+            interruptible_sleep_s(1);
             continue;
         }
 
@@ -1042,7 +1352,16 @@ int main(int argc, char **argv) {
                 ssize_t n = read(ctx.devs[i].fd, &ev, sizeof(ev));
                 if (n < 0) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    if (errno == ENODEV) need_rescan = true;
+                    if (errno == EINTR) continue;
+                    log_msg(&ctx, false, "Read error on %s (%s): %s — will rescan",
+                            ctx.devs[i].path, ctx.devs[i].name, strerror(errno));
+                    need_rescan = true;
+                    break;
+                }
+                if (n == 0) {
+                    log_msg(&ctx, false, "EOF on %s (%s) — will rescan",
+                            ctx.devs[i].path, ctx.devs[i].name);
+                    need_rescan = true;
                     break;
                 }
                 if (n != (ssize_t)sizeof(ev)) break;
@@ -1050,40 +1369,45 @@ int main(int argc, char **argv) {
                 now = monotonic_ms();
 
                 if (ev.type == EV_KEY && (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN)) {
-                    /* Keep CPU awake while button gesture is active */
-                    wakelock_acquire(&ctx, now, ctx.cfg.long_press_ms + 500);
                     gesture_on_volume_key(&ctx.engine, ev.code, ev.value, now);
                 } else if (ev.type == EV_KEY && ev.code == KEY_POWER) {
                     ctx.screen_cache_valid = false;
-                    wakelock_acquire(&ctx, now, ctx.cfg.long_press_ms + 500);
                     gesture_on_power_key(&ctx.engine, ev.value, now);
                 } else if (ev.type == EV_MSC) {
                     /* Skip raw scan codes so swallowed key presses emit nothing */
                     continue;
                 } else if (ev.type == EV_SYN) {
+#ifdef SYN_DROPPED
+                    if (ev.code == SYN_DROPPED) {
+                        log_msg(&ctx, false, "SYN_DROPPED on %s — resetting gesture state",
+                                ctx.devs[i].path);
+                        gesture_reset(&ctx.engine);
+                        forwarded_non_vol = false;
+                        continue;
+                    }
+#endif
                     if (forwarded_non_vol) {
                         uinput_send_event(ctx.uinput_fd, ev.type, ev.code, ev.value);
                         forwarded_non_vol = false;
                     }
-                } else {
-                    /* Forward all other events (e.g. EV_SW, other EV_KEY) immediately */
+                } else if (ev.type == EV_KEY || ev.type == EV_SW) {
+                    /* Forward only event types registered on the virtual uinput device */
                     uinput_send_event(ctx.uinput_fd, ev.type, ev.code, ev.value);
                     forwarded_non_vol = true;
                 }
             }
+            if (need_rescan) break;
         }
 
         if (need_rescan && !g_stop) {
-            sleep(1);
-            while (!g_stop && open_and_grab_all(&ctx) < 0) {
-                sleep(2);
-            }
+            release_runtime_resources(&ctx);
+            interruptible_sleep_s(1);
         }
     }
 
     log_msg(&ctx, false, "Shutting down Audio Control daemon");
-    wakelock_release(&ctx);
-    close_devices(&ctx);
-    if (ctx.pid_path[0] != '\0') unlink(ctx.pid_path);
+    release_runtime_resources(&ctx);
+    wakelock_force_unlock();
+    release_pidfile_lock(&ctx);
     return 0;
 }
